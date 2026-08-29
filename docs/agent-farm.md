@@ -94,7 +94,11 @@ rather than cookies, cross-site form requests cannot authenticate as the operato
 
 ```text
 GET  /api/farm/agents
+GET  /api/farm/marketplace
 GET  /api/farm/agents/{agent_id}/capabilities
+GET  /api/farm/agents/{agent_id}/source
+PUT  /api/farm/agents/{agent_id}/source
+PUT  /api/farm/agents/{agent_id}/wasm-tools/{tool_id}/module
 GET  /a2a/{agent_id}/.well-known/agent-card.json
 GET  /api/farm/tasks
 POST /api/farm/tasks
@@ -106,6 +110,32 @@ GET  /api/farm/artifacts/{sha256}/metadata
 Task creation is checked against both sides of the A2A ACL. Tasks are stored atomically under
 `<users_root>/_farm/tasks.json` and carry context, parent, requester, assignee, skill, and
 delegation-depth fields.
+
+## Marketplace and Source Editing
+
+The workspace marketplace is generated from the same farm registry as task routing. It lists:
+
+- A2A skills exposed by agents;
+- local Wasm tools;
+- MCP plugin surfaces;
+- MCP server records;
+- MCP credential/transport connections;
+- MCP tool and resource calls.
+
+The dashboard reads this through `GET /api/farm/marketplace`, filtered by the caller's
+control-plane agent scope. Selecting an item opens the inspector with effect, approval, scopes,
+data classes, schemas, and source editing.
+
+`GET /api/farm/agents/{agent_id}/source` returns the current agent manifest TOML and declared
+Wasm modules. `PUT /api/farm/agents/{agent_id}/source` validates the TOML as an
+`AgentManifest`, requires the manifest ID to match the route, and writes it atomically. Saved
+manifest changes require a daemon reload or future registry hot reload before they affect live
+routing.
+
+`PUT /api/farm/agents/{agent_id}/wasm-tools/{tool_id}/module` replaces a declared Wasm module
+with base64-encoded bytes. The host only allows this when the agent manifest enables Wasm
+creation or publishing, checks the standard Wasm magic header, and writes only under the agent's
+configured `wasm.tools_dir`.
 
 ## Immutable cross-VM artifacts
 

@@ -8,6 +8,7 @@
 pub mod artifact;
 pub mod capability;
 pub mod manifest;
+pub mod marketplace;
 pub mod reconcile;
 pub mod registry;
 pub mod router;
@@ -18,6 +19,7 @@ pub mod wasm;
 pub use artifact::{ArtifactError, ArtifactRecord, ArtifactStore};
 pub use capability::{Capability, CapabilityEffect, CapabilityKind, CapabilityUri};
 pub use manifest::{AgentManifest, ManifestError};
+pub use marketplace::{AgentSource, MarketplaceItem, MarketplaceKind, WasmSource};
 pub use reconcile::{AgentRuntimeState, ReconcileAction, ReconcilePlan, RuntimePhase};
 pub use registry::{AgentRecord, FarmRegistry};
 pub use router::{CapabilityBackend, CapabilityRouter, Invocation, InvocationResult, RouterError};

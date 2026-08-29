@@ -1,9 +1,12 @@
 const state = {
   agents: [],
   tasks: [],
+  marketplace: [],
   view: "tasks",
   selectedTaskId: null,
   selectedAgentId: null,
+  selectedMarketplaceId: null,
+  sourceAgentId: null,
   chat: null,
   pendingFile: null,
   threads: loadThreads(),
@@ -35,6 +38,15 @@ const elements = {
   a2aQuestion: document.getElementById("a2a-question"),
   a2aError: document.getElementById("a2a-error"),
   a2aRouteNote: document.getElementById("a2a-route-note"),
+  sourceDialog: document.getElementById("source-dialog"),
+  sourceForm: document.getElementById("source-form"),
+  sourceTitle: document.getElementById("source-title"),
+  sourceNote: document.getElementById("source-note"),
+  sourceError: document.getElementById("source-error"),
+  manifestSource: document.getElementById("manifest-source"),
+  wasmTool: document.getElementById("wasm-tool"),
+  wasmModuleFile: document.getElementById("wasm-module-file"),
+  uploadWasmButton: document.getElementById("upload-wasm-button"),
 };
 
 const terminalStates = new Set(["completed", "failed", "canceled", "rejected"]);
@@ -181,6 +193,37 @@ function renderAgents() {
     grid.append(card);
   }
   elements.content.append(grid);
+}
+
+function renderMarketplace() {
+  setHeader("□", "marketplace", "Skills, Wasm tools, MCP servers, connections, and tool calls");
+  elements.content.className = "content marketplace-content";
+  elements.content.replaceChildren();
+  if (!state.marketplace.length) {
+    elements.content.append(node("div", "empty-state", "No marketplace entries are available for this control-plane token."));
+    return;
+  }
+  const summary = node("div", "marketplace-summary");
+  const kinds = ["plugin", "skill", "wasm_tool", "mcp_server", "mcp_connection", "mcp_tool", "mcp_resource"];
+  for (const kind of kinds) {
+    const count = state.marketplace.filter((item) => item.kind === kind).length;
+    summary.append(node("span", "market-chip", `${kind.replaceAll("_", " ")} · ${count}`));
+  }
+  const grid = node("div", "marketplace-grid");
+  for (const item of state.marketplace) grid.append(renderMarketplaceItem(item));
+  elements.content.append(summary, grid);
+}
+
+function renderMarketplaceItem(item) {
+  const card = node("button", "marketplace-card");
+  card.type = "button";
+  if (item.id === state.selectedMarketplaceId) card.classList.add("selected");
+  card.addEventListener("click", () => inspectMarketplaceItem(item));
+  const top = node("div", "marketplace-card-top");
+  top.append(node("span", "market-kind", item.kind.replaceAll("_", " ")), node("span", `state-pill ${item.status}`, item.status));
+  const uri = item.invocation_uri || item.server_url || item.id;
+  card.append(top, node("h3", "", item.name.replaceAll("_", " ")), node("p", "", item.description), node("code", "market-uri", uri), node("small", "", `${item.agent_name} · ${item.effect}`));
+  return card;
 }
 
 function renderArchitecture() {
@@ -341,12 +384,22 @@ function formatBytes(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+function bytesToBase64(bytes) {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+  }
+  return btoa(binary);
+}
+
 function render() {
   document.querySelectorAll(".channel").forEach((button) => button.classList.toggle("active", button.dataset.view === state.view));
   renderSidebar();
   renderMetrics();
   if (state.view === "chat") renderChat();
   else if (state.view === "agents") renderAgents();
+  else if (state.view === "marketplace") renderMarketplace();
   else if (state.view === "architecture") renderArchitecture();
   else renderTasks();
 }
@@ -363,6 +416,27 @@ function inspectTask(task) {
   elements.detailContent.replaceChildren(detailRow("State", taskState(task)), detailRow("Requester", task.requester), detailRow("Assignee", task.assignee), detailRow("Task", task.id), detailRow("Context", task.context_id), detailRow("Depth", String(task.delegation_depth)));
   elements.detailContent.append(node("h3", "", "Input"), node("pre", "json-block", JSON.stringify(task.input, null, 2)), node("h3", "", "Output"), node("pre", "json-block", JSON.stringify(task.output, null, 2)));
   if (state.view === "tasks") renderTasks();
+}
+
+function inspectMarketplaceItem(item) {
+  state.selectedMarketplaceId = item.id;
+  elements.detailTitle.textContent = item.name.replaceAll("_", " ");
+  elements.detailContent.replaceChildren(
+    detailRow("Kind", item.kind.replaceAll("_", " ")),
+    detailRow("Agent", `${item.agent_name} (${item.agent_id})`),
+    detailRow("Status", item.status),
+    detailRow("Effect", item.effect),
+    detailRow("Approval", item.requires_approval ? "Required" : "Not required"),
+    detailRow("URI", item.invocation_uri || item.server_url || item.id),
+  );
+  if (item.required_scopes?.length) elements.detailContent.append(node("h3", "", "Scopes"), node("pre", "json-block", item.required_scopes.join("\n")));
+  if (item.data_classes?.length) elements.detailContent.append(node("h3", "", "Data classes"), node("pre", "json-block", item.data_classes.join("\n")));
+  elements.detailContent.append(node("h3", "", "Schemas"), node("pre", "json-block", JSON.stringify({ input: item.input_schema, output: item.output_schema }, null, 2)));
+  const edit = node("button", "primary-button detail-action", "Edit source");
+  edit.type = "button";
+  edit.addEventListener("click", () => openSourceDialog(item.agent_id));
+  elements.detailContent.append(edit);
+  if (state.view === "marketplace") renderMarketplace();
 }
 
 async function inspectAgent(agent) {
@@ -516,6 +590,63 @@ async function openTaskDialog() {
   elements.taskDialog.showModal();
 }
 
+async function openSourceDialog(agentId) {
+  elements.sourceError.textContent = "";
+  elements.wasmTool.replaceChildren();
+  elements.wasmModuleFile.value = "";
+  const source = await api(`/api/farm/agents/${encodeURIComponent(agentId)}/source`);
+  state.sourceAgentId = agentId;
+  const agent = agentById(agentId);
+  elements.sourceTitle.textContent = agent ? `Edit ${agent.name}` : `Edit ${agentId}`;
+  elements.sourceNote.textContent = `${source.manifest_path} · saved manifest changes apply after the daemon reloads the farm registry.`;
+  elements.manifestSource.value = source.manifest_toml;
+  for (const tool of source.wasm_tools) {
+    const option = document.createElement("option");
+    option.value = tool.id;
+    option.disabled = !tool.editable;
+    option.textContent = `${tool.id} — ${tool.module}${tool.editable ? "" : " (locked)"}`;
+    elements.wasmTool.append(option);
+  }
+  elements.uploadWasmButton.disabled = !source.wasm_tools.some((tool) => tool.editable);
+  elements.sourceDialog.showModal();
+}
+
+async function submitSource(event) {
+  event.preventDefault();
+  elements.sourceError.textContent = "";
+  try {
+    await api(`/api/farm/agents/${encodeURIComponent(state.sourceAgentId)}/source`, {
+      method: "PUT",
+      body: JSON.stringify({ manifest_toml: elements.manifestSource.value }),
+    });
+    elements.sourceDialog.close();
+    await refresh();
+  } catch (error) {
+    elements.sourceError.textContent = error.message;
+  }
+}
+
+async function uploadWasmModule() {
+  elements.sourceError.textContent = "";
+  const file = elements.wasmModuleFile.files?.[0];
+  const toolId = elements.wasmTool.value;
+  if (!state.sourceAgentId || !toolId || !file) {
+    elements.sourceError.textContent = "Choose a Wasm tool and .wasm module first.";
+    return;
+  }
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const base64 = bytesToBase64(bytes);
+    await api(`/api/farm/agents/${encodeURIComponent(state.sourceAgentId)}/wasm-tools/${encodeURIComponent(toolId)}/module`, {
+      method: "PUT",
+      body: JSON.stringify({ base64 }),
+    });
+    elements.sourceError.textContent = "Wasm module saved.";
+  } catch (error) {
+    elements.sourceError.textContent = error.message;
+  }
+}
+
 async function submitTask(event) {
   event.preventDefault();
   elements.formError.textContent = "";
@@ -596,9 +727,10 @@ async function waitForTask(taskId) {
 
 async function refresh() {
   try {
-    const [health, agents, tasks] = await Promise.all([api("/api/health"), api("/api/farm/agents"), api("/api/farm/tasks")]);
+    const [health, agents, tasks, marketplace] = await Promise.all([api("/api/health"), api("/api/farm/agents"), api("/api/farm/tasks"), api("/api/farm/marketplace")]);
     state.agents = agents;
     state.tasks = tasks;
+    state.marketplace = marketplace;
     elements.healthDot.classList.add("online");
     elements.connectionLabel.textContent = `${health.status} · live`;
     renderSidebar();
@@ -630,9 +762,13 @@ document.getElementById("close-dialog").addEventListener("click", () => elements
 document.getElementById("cancel-task").addEventListener("click", () => elements.taskDialog.close());
 document.getElementById("close-a2a-dialog").addEventListener("click", () => elements.a2aDialog.close());
 document.getElementById("cancel-a2a").addEventListener("click", () => elements.a2aDialog.close());
+document.getElementById("close-source-dialog").addEventListener("click", () => elements.sourceDialog.close());
+document.getElementById("cancel-source").addEventListener("click", () => elements.sourceDialog.close());
 elements.requester.addEventListener("change", () => loadCapabilities().catch((error) => { elements.formError.textContent = error.message; }));
 elements.taskForm.addEventListener("submit", submitTask);
 elements.a2aForm.addEventListener("submit", submitA2aQuestion);
+elements.sourceForm.addEventListener("submit", submitSource);
+elements.uploadWasmButton.addEventListener("click", uploadWasmModule);
 window.addEventListener("beforeunload", closeChat);
 
 refresh();

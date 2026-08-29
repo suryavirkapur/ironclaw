@@ -28,6 +28,7 @@
           <p class="section-label">Channels</p>
           <button class="channel" data-view="chat"><span>●</span> conversations</button>
           <button class="channel active" data-view="tasks"><span>#</span> delivery</button>
+          <button class="channel" data-view="marketplace"><span>□</span> marketplace</button>
           <button class="channel" data-view="agents"><span>#</span> team</button>
           <button class="channel" data-view="architecture"><span>#</span> architecture</button>
         </nav>
@@ -125,6 +126,39 @@
         <footer>
           <button type="button" class="secondary-button" id="cancel-a2a">Cancel</button>
           <button type="submit" class="primary-button">Send A2A request</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog id="source-dialog">
+      <form id="source-form" method="dialog">
+        <header>
+          <div>
+            <p class="eyebrow">Manifest source</p>
+            <h2 id="source-title">Edit agent</h2>
+          </div>
+          <button type="button" class="icon-button" id="close-source-dialog" aria-label="Close">×</button>
+        </header>
+        <p class="privacy-note" id="source-note"></p>
+        <label>
+          Agent TOML
+          <textarea id="manifest-source" rows="16" spellcheck="false" required></textarea>
+        </label>
+        <div class="wasm-editor">
+          <label>
+            Wasm tool
+            <select id="wasm-tool"></select>
+          </label>
+          <label>
+            Module file
+            <input id="wasm-module-file" type="file" accept=".wasm,application/wasm" />
+          </label>
+          <button type="button" class="secondary-button" id="upload-wasm-button">Replace module</button>
+        </div>
+        <p class="form-error" id="source-error"></p>
+        <footer>
+          <button type="button" class="secondary-button" id="cancel-source">Cancel</button>
+          <button type="submit" class="primary-button">Save TOML</button>
         </footer>
       </form>
     </dialog>
