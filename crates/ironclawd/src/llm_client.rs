@@ -1,13 +1,17 @@
 use std::sync::Arc;
 
+use common::agent::{
+    AgentPlan as ToolPlan, PlannedToolCall, ToolObservation as ToolLoopObservation,
+};
 use common::config::{HostLlmApi, HostLlmConfig};
 use rig::client::CompletionClient;
 use rig::completion::message::{AssistantContent, Message, ToolCall};
 use rig::completion::{CompletionError, CompletionModel, ToolDefinition};
 use rig::message::ToolChoice;
 use rig::OneOrMany;
-use serde::Deserialize;
 use serde_json::{json, Value};
+
+const MAX_TOOL_CONTEXT_CHARS: usize = 24_000;
 
 trait ProviderComplete: Send + Sync {
     fn complete(
@@ -29,7 +33,7 @@ struct NativeCompletionRequest {
 #[derive(Clone, Debug)]
 enum NativeCompletion {
     Text(String),
-    ToolCall(ToolCall),
+    ToolCalls(Vec<ToolCall>),
 }
 
 struct CompleteFn<M: CompletionModel> {
@@ -58,21 +62,16 @@ impl<M: CompletionModel + 'static> ProviderComplete for CompleteFn<M> {
             }
 
             let response = model.completion(builder.build()).await?;
-            let mut tool_calls = response.choice.iter().filter_map(|item| match item {
-                AssistantContent::ToolCall(call) => Some(call.clone()),
-                _ => None,
-            });
-            if let Some(call) = tool_calls.next() {
-                if tool_calls.next().is_some() {
-                    // The guest deliberately executes one capability at a time. Select
-                    // the model's first call; the next planning round receives that
-                    // observation and can schedule the remaining independent calls.
-                    tracing::debug!(
-                        selected_tool = %call.function.name,
-                        "serialized parallel model tool calls for Firecracker guest"
-                    );
-                }
-                return Ok(NativeCompletion::ToolCall(call));
+            let tool_calls = response
+                .choice
+                .iter()
+                .filter_map(|item| match item {
+                    AssistantContent::ToolCall(call) => Some(call.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !tool_calls.is_empty() {
+                return Ok(NativeCompletion::ToolCalls(tool_calls));
             }
 
             let text = response
@@ -119,21 +118,6 @@ pub struct LlmClient {
 pub struct ConversationMessage {
     pub role: String,
     pub text: String,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct ToolLoopObservation {
-    pub iteration: usize,
-    pub tool: String,
-    pub input: String,
-    pub ok: bool,
-    pub output: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ToolPlan {
-    Tool { tool: String, input: String },
-    Answer { text: String },
 }
 
 #[derive(Debug)]
@@ -257,34 +241,17 @@ impl LlmClient {
         result.map_err(|error| LlmClientError::new(error.to_string()))
     }
 
-    pub async fn complete(&self, prompt: &str) -> Result<String, LlmClientError> {
-        match self
-            .request(NativeCompletionRequest {
-                prompt: Message::user(prompt),
-                history: Vec::new(),
-                preamble: None,
-                tools: Vec::new(),
-            })
-            .await?
-        {
-            NativeCompletion::Text(text) => Ok(text),
-            NativeCompletion::ToolCall(_) => Err(LlmClientError::new(
-                "text-only completion unexpectedly returned a tool call",
-            )),
-        }
-    }
-
     pub async fn plan_tool_or_answer(
         &self,
         user_text: &str,
-        allowed_tools: &[String],
+        tools: &[tools::ToolSpec],
         memory_block: Option<&str>,
         history: Option<&[ConversationMessage]>,
         observations: Option<&[ToolLoopObservation]>,
     ) -> Result<ToolPlan, LlmClientError> {
         let request = build_native_planning_request(
             user_text,
-            allowed_tools,
+            tools,
             memory_block,
             history,
             observations.unwrap_or_default(),
@@ -300,55 +267,47 @@ impl LlmClient {
                 );
                 Ok(ToolPlan::Answer { text })
             }
-            NativeCompletion::ToolCall(call) => {
-                let tool = call.function.name;
-                if !allowed_tools.iter().any(|allowed| allowed == &tool) {
-                    return Err(LlmClientError::new(format!(
-                        "provider returned non-allowlisted tool call: {tool}"
-                    )));
-                }
-                let input = encode_guest_tool_input(&tool, &call.function.arguments)?;
+            NativeCompletion::ToolCalls(calls) => {
+                let calls = calls
+                    .into_iter()
+                    .map(|call| {
+                        let tool = call.function.name;
+                        if !tools.iter().any(|allowed| allowed.name == tool) {
+                            return Err(LlmClientError::new(format!(
+                                "provider returned non-allowlisted tool call: {tool}"
+                            )));
+                        }
+                        let input = encode_guest_tool_input(&tool, &call.function.arguments)?;
+                        Ok(PlannedToolCall { tool, input })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 tracing::info!(
-                    tool,
+                    tool_count = calls.len(),
                     observation_count = observations.map_or(0, <[ToolLoopObservation]>::len),
-                    input_length = input.len(),
-                    "native planner requested a tool"
+                    "native planner requested tools"
                 );
-                Ok(ToolPlan::Tool { tool, input })
+                if calls.len() == 1 {
+                    let call = calls.into_iter().next().expect("one tool call");
+                    Ok(ToolPlan::Tool {
+                        tool: call.tool,
+                        input: call.input,
+                    })
+                } else {
+                    Ok(ToolPlan::Tools { calls })
+                }
             }
         }
-    }
-
-    pub async fn finalize_with_tool_output(
-        &self,
-        user_text: &str,
-        tool: &str,
-        input: &str,
-        tool_ok: bool,
-        tool_output: &str,
-        memory_block: Option<&str>,
-        history: Option<&[ConversationMessage]>,
-    ) -> Result<String, LlmClientError> {
-        let prompt = build_tool_finalize_prompt(
-            user_text,
-            tool,
-            input,
-            tool_ok,
-            tool_output,
-            memory_block,
-            history,
-        );
-        self.complete(&prompt).await
     }
 }
 
 fn build_native_planning_request(
     user_text: &str,
-    allowed_tools: &[String],
+    tools: &[tools::ToolSpec],
     memory_block: Option<&str>,
     conversation: Option<&[ConversationMessage]>,
     observations: &[ToolLoopObservation],
 ) -> Result<NativeCompletionRequest, LlmClientError> {
+    let observations = recent_observations(observations, MAX_TOOL_CONTEXT_CHARS);
     let mut history = conversation
         .unwrap_or_default()
         .iter()
@@ -362,9 +321,13 @@ fn build_native_planning_request(
         .collect::<Vec<_>>();
 
     let preamble = planner_preamble(memory_block);
-    let tools = allowed_tools
+    let tools = tools
         .iter()
-        .map(|name| tool_definition(name))
+        .map(|spec| ToolDefinition {
+            name: spec.name.clone(),
+            description: spec.description.clone(),
+            parameters: spec.parameters.clone(),
+        })
         .collect();
 
     if observations.is_empty() {
@@ -413,6 +376,23 @@ fn build_native_planning_request(
     })
 }
 
+fn recent_observations(
+    observations: &[ToolLoopObservation],
+    max_chars: usize,
+) -> &[ToolLoopObservation] {
+    let mut used = 0usize;
+    let mut start = observations.len();
+    for observation in observations.iter().rev() {
+        let size = observation.input.chars().count() + observation.output.chars().count();
+        if start < observations.len() && used.saturating_add(size) > max_chars {
+            break;
+        }
+        used = used.saturating_add(size);
+        start -= 1;
+    }
+    &observations[start..]
+}
+
 fn planner_preamble(memory_block: Option<&str>) -> String {
     let memory = build_memory_block(memory_block);
     let current_date = chrono::Utc::now().date_naive();
@@ -445,208 +425,6 @@ fn planner_preamble(memory_block: Option<&str>) -> String {
          result, repair the file, and repeat until it passes or report the concrete blocker.\n\
          {memory}"
     )
-}
-
-fn tool_definition(name: &str) -> ToolDefinition {
-    let (description, parameters) = match name {
-        "file_read" => (
-            "Read a UTF-8 file from the Firecracker guest workspace.",
-            object_schema(
-                json!({"path": {"type": "string", "description": "Workspace-relative path"}}),
-                &["path"],
-            ),
-        ),
-        "file_write" => (
-            "Write text to a file in the Firecracker guest workspace.",
-            object_schema(
-                json!({
-                    "path": {"type": "string", "description": "Workspace-relative path"},
-                    "contents": {"type": "string"}
-                }),
-                &["path", "contents"],
-            ),
-        ),
-        "bash" => (
-            "Run a shell command as root inside the Firecracker guest.",
-            object_schema(json!({"command": {"type": "string"}}), &["command"]),
-        ),
-        "code_exec" => (
-            "Execute Python, JavaScript, or shell code inside the Firecracker guest workspace.",
-            object_schema(
-                json!({
-                    "language": {"type": "string", "enum": ["python", "python3", "javascript", "node", "bash", "sh"]},
-                    "code": {"type": "string"},
-                    "stdin": {"type": ["string", "null"]}
-                }),
-                &["language", "code"],
-            ),
-        ),
-        "tool_install" => (
-            "Install a reusable script tool inside the persistent Firecracker guest.",
-            object_schema(
-                json!({
-                    "name": {"type": "string"},
-                    "language": {"type": "string", "enum": ["python", "python3", "javascript", "node", "bash", "sh"]},
-                    "code": {"type": "string"},
-                    "description": {"type": "string"}
-                }),
-                &["name", "language", "code"],
-            ),
-        ),
-        "tool_call" => (
-            "Call a reusable tool previously installed in the Firecracker guest.",
-            object_schema(
-                json!({
-                    "name": {"type": "string"},
-                    "args": {"type": "string", "description": "Text passed to the tool on stdin"}
-                }),
-                &["name"],
-            ),
-        ),
-        "schedule_job" => (
-            "Create or update a cron-scheduled job executed inside the Firecracker guest.",
-            object_schema(
-                json!({
-                    "id": {"type": "string"},
-                    "schedule": {
-                        "type": "string",
-                        "description": "One five-field cron expression. Every N minutes must use */N * * * * (for example, every 10 minutes is */10 * * * *). Do not create separate minute-offset jobs."
-                    },
-                    "description": {"type": "string"},
-                    "task": {"type": "string", "description": "Shell command run inside the guest"}
-                }),
-                &["id", "schedule", "task"],
-            ),
-        ),
-        "list_jobs" => (
-            "List cron jobs configured inside the Firecracker guest.",
-            object_schema(json!({}), &[]),
-        ),
-        "weather" => (
-            "Fetch live weather from the allowlisted weather service without fallback data.",
-            object_schema(
-                json!({
-                    "cities": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "minItems": 1
-                    }
-                }),
-                &["cities"],
-            ),
-        ),
-        "publish_artifact" => (
-            "Send an existing supported guest-workspace file to the user as an attachment. Use this after file_write whenever the user asks to receive or download the file.",
-            object_schema(
-                json!({
-                    "path": {"type": "string", "description": "Workspace-relative artifact path"},
-                    "caption": {"type": "string"}
-                }),
-                &["path"],
-            ),
-        ),
-        "share_artifact" => (
-            "Upload an immutable content-addressed copy of a workspace file without completing the current A2A task. Pass the returned artifact_id in a delegated task's input so that the child can import and verify the exact bytes.",
-            object_schema(
-                json!({
-                    "path": {"type": "string", "description": "Workspace-relative artifact path"},
-                    "caption": {"type": "string"}
-                }),
-                &["path"],
-            ),
-        ),
-        "browser" => (
-            "Search the live web or fetch an HTTP(S) page from inside the Firecracker guest. Use search first for current facts, then fetch an authoritative result URL. Never answer a current-fact question from model memory when this tool is available.",
-            object_schema(
-                json!({
-                    "action": {"type": "string", "enum": ["search", "fetch"]},
-                    "query": {"type": "string", "description": "Required when action is search"},
-                    "url": {"type": "string", "description": "Required when action is fetch"}
-                }),
-                &["action"],
-            ),
-        ),
-        "browser_action" => (
-            "Perform a browser action inside the Firecracker guest. Actions include navigate, snapshot, click, fill, press, wait, screenshot, get_text, get_url, back, forward, reload, and close.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string"},
-                    "url": {"type": "string"},
-                    "ref": {"type": "string"},
-                    "text": {"type": "string"},
-                    "key": {"type": "string"},
-                    "interactive": {"type": "boolean"},
-                    "compact": {"type": "boolean"},
-                    "depth": {"type": "integer"},
-                    "selector": {"type": "string"},
-                    "path": {"type": "string"}
-                },
-                "required": ["action"],
-                "additionalProperties": true
-            }),
-        ),
-        "mcp_call" => (
-            "Call one MCP tool explicitly granted to this agent. Credentials remain on the host.",
-            object_schema(
-                json!({
-                    "server": {"type": "string"},
-                    "tool": {"type": "string"},
-                    "arguments": {"type": "object", "additionalProperties": true}
-                }),
-                &["server", "tool", "arguments"],
-            ),
-        ),
-        "delegate_task" => (
-            "Delegate a durable child task to an authorized specialist agent. Use await_task afterward when the parent result depends on the specialist's output.",
-            object_schema(
-                json!({
-                    "assignee": {"type": "string"},
-                    "skill": {"type": "string"},
-                    "input": {"type": "object", "additionalProperties": true}
-                }),
-                &["assignee", "skill", "input"],
-            ),
-        ),
-        "await_task" => (
-            "Wait for a child task created by this agent to finish and return its complete durable task record. If artifact_ids is non-empty and you need the files, call import_artifact for each id.",
-            object_schema(
-                json!({
-                    "task_id": {"type": "string"},
-                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300}
-                }),
-                &["task_id"],
-            ),
-        ),
-        "import_artifact" => (
-            "Import a content-addressed artifact from this agent's completed direct child task or direct parent's active task into the current private Firecracker workspace. The host verifies lineage and the guest verifies SHA-256.",
-            object_schema(
-                json!({
-                    "artifact_id": {"type": "string", "description": "64-character artifact id returned by await_task"},
-                    "destination": {"type": "string", "description": "Optional workspace-relative destination path"}
-                }),
-                &["artifact_id"],
-            ),
-        ),
-        _ => (
-            "Run an allowlisted tool inside the Firecracker guest.",
-            object_schema(json!({"input": {"type": "string"}}), &["input"]),
-        ),
-    };
-    ToolDefinition {
-        name: name.to_string(),
-        description: description.to_string(),
-        parameters,
-    }
-}
-
-fn object_schema(properties: Value, required: &[&str]) -> Value {
-    json!({
-        "type": "object",
-        "properties": properties,
-        "required": required,
-        "additionalProperties": false
-    })
 }
 
 fn encode_guest_tool_input(tool: &str, arguments: &Value) -> Result<String, LlmClientError> {
@@ -720,43 +498,6 @@ fn decode_guest_tool_input(tool: &str, input: &str) -> Value {
     }
 }
 
-fn build_tool_finalize_prompt(
-    user_text: &str,
-    tool: &str,
-    input: &str,
-    tool_ok: bool,
-    tool_output: &str,
-    memory_block: Option<&str>,
-    history: Option<&[ConversationMessage]>,
-) -> String {
-    let status = if tool_ok { "ok" } else { "error" };
-    let memory = build_memory_block(memory_block);
-    let history = build_history_block(history);
-    format!(
-        "You are IronClaw. Write the final user-facing response using the tool result.\n\
-         {memory}{history}\
-         User message:\n{user_text}\n\
-         Tool: {tool}\nInput:\n{input}\nStatus: {status}\nOutput:\n{tool_output}\n\
-         Answer directly. If the tool failed, explain the failure briefly."
-    )
-}
-
-fn build_history_block(history: Option<&[ConversationMessage]>) -> String {
-    let Some(history) = history.filter(|messages| !messages.is_empty()) else {
-        return String::new();
-    };
-    let mut block = String::from("Conversation history:\n");
-    for message in history {
-        let role = if message.role == "assistant" {
-            "assistant"
-        } else {
-            "user"
-        };
-        block.push_str(&format!("{role}: {}\n", message.text));
-    }
-    block
-}
-
 fn build_memory_block(memory_block: Option<&str>) -> String {
     match memory_block
         .map(str::trim)
@@ -812,10 +553,10 @@ mod tests {
     }
 
     fn native_call(name: &str, arguments: Value) -> NativeCompletion {
-        NativeCompletion::ToolCall(ToolCall::new(
+        NativeCompletion::ToolCalls(vec![ToolCall::new(
             "call-1".to_string(),
             ToolFunction::new(name.to_string(), arguments),
-        ))
+        )])
     }
 
     #[tokio::test]
@@ -830,7 +571,7 @@ mod tests {
         let result = client
             .plan_tool_or_answer(
                 "write the result",
-                &["file_write".to_string()],
+                &[tools::tool_spec("file_write")],
                 None,
                 None,
                 None,
@@ -853,6 +594,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn planner_preserves_native_tool_call_batches() {
+        let provider = Arc::new(SequenceProvider::new(vec![NativeCompletion::ToolCalls(
+            vec![
+                ToolCall::new(
+                    "call-1".to_string(),
+                    ToolFunction::new("file_read".to_string(), json!({"path": "a.txt"})),
+                ),
+                ToolCall::new(
+                    "call-2".to_string(),
+                    ToolFunction::new("file_read".to_string(), json!({"path": "b.txt"})),
+                ),
+            ],
+        )]));
+        let client = LlmClient {
+            backend: ProviderBackend::Completions(provider),
+        };
+        let result = client
+            .plan_tool_or_answer(
+                "read both files",
+                &[tools::tool_spec("file_read")],
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            ToolPlan::Tools {
+                calls: vec![
+                    PlannedToolCall {
+                        tool: "file_read".to_string(),
+                        input: "a.txt".to_string(),
+                    },
+                    PlannedToolCall {
+                        tool: "file_read".to_string(),
+                        input: "b.txt".to_string(),
+                    },
+                ]
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn planner_returns_plain_assistant_text_without_json_parsing() {
         let provider = Arc::new(SequenceProvider::new(vec![NativeCompletion::Text(
             "Done, with no JSON envelope.".to_string(),
@@ -861,7 +646,7 @@ mod tests {
             backend: ProviderBackend::Completions(provider),
         };
         let result = client
-            .plan_tool_or_answer("hello", &["bash".to_string()], None, None, None)
+            .plan_tool_or_answer("hello", &[tools::tool_spec("bash")], None, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -883,7 +668,7 @@ mod tests {
         client
             .plan_tool_or_answer(
                 "write a file",
-                &["file_write".to_string()],
+                &[tools::tool_spec("file_write")],
                 None,
                 None,
                 Some(&[ToolLoopObservation {
@@ -923,6 +708,22 @@ mod tests {
             decode_guest_tool_input("file_write", "a.txt\nhello"),
             json!({"path": "a.txt", "contents": "hello"})
         );
+    }
+
+    #[test]
+    fn tool_context_keeps_recent_results_within_budget() {
+        let observations = (1..=3)
+            .map(|iteration| ToolLoopObservation {
+                iteration,
+                tool: "file_read".to_string(),
+                input: "x".repeat(4),
+                ok: true,
+                output: "x".repeat(8),
+            })
+            .collect::<Vec<_>>();
+        let recent = recent_observations(&observations, 24);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].iteration, 2);
     }
 
     #[test]

@@ -5,8 +5,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
 ADDR="${ADDR:-127.0.0.1:9938}"
-WS_URL="${WS_URL:-ws://${ADDR}/ws}"
-HOST_CONFIG="${HOST_CONFIG:-configs/ironclawd.guest-tools.toml}"
+WS_URL="${WS_URL:-ws://${ADDR}/ws?user_id=smoke-tools&session_id=smoke-tools}"
+HOST_CONFIG="${HOST_CONFIG:-configs/ironclawd.cli.toml}"
 HOST_LOG="${HOST_LOG:-/tmp/ironclawd.guest-tools.log}"
 CLIENT_LOG="${CLIENT_LOG:-/tmp/ironclawd.guest-tools.client.log}"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-8}"
@@ -30,10 +30,18 @@ trap cleanup EXIT
 
 require_bin cargo
 require_bin node
+require_bin firecracker
+
+if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+  echo "Firecracker smoke requires read/write access to /dev/kvm" >&2
+  exit 1
+fi
 
 rm -f "${HOST_LOG}" "${CLIENT_LOG}" 2>/dev/null || true
 
-IRONCLAWD_CONFIG="${HOST_CONFIG}" cargo run -q -p ironclawd >"${HOST_LOG}" 2>&1 &
+OPENAI_API_KEY="${OPENAI_API_KEY:-smoke-key-not-used}" \
+  IRONCLAWD_CONFIG="${HOST_CONFIG}" \
+  cargo run -q -p ironclawd --features firecracker >"${HOST_LOG}" 2>&1 &
 IRONCLAWD_PID=$!
 
 attempt=1

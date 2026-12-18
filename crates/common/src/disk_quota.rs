@@ -26,8 +26,6 @@ impl DiskQuota {
     pub fn setup(&self, brain_path: &Path) -> Result<(), QuotaError> {
         self.ensure_root()?;
 
-        let quota_file = brain_path.join(".quota");
-
         Command::new("setquota")
             .args(["-u", &self.user_id])
             .args(["0"])
@@ -41,7 +39,7 @@ impl DiskQuota {
         Ok(())
     }
 
-    pub fn check_usage(&self, brain_path: &Path) -> Result<u64, QuotaError> {
+    pub fn check_usage(&self, _brain_path: &Path) -> Result<u64, QuotaError> {
         let output = Command::new("quota")
             .args(["-u", &self.user_id])
             .args(["--no-pipe", "-w"])

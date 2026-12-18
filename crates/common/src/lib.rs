@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod auth_transport;
 pub mod cgroup;
 pub mod codec;

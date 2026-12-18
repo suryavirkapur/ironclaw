@@ -21,6 +21,7 @@ api = "chat_completions"
 
 [firecracker]
 enabled = true
+enable_network = false
 kernel_path = "../kernels/firecracker/vmlinux-6.1.155.bin"
 rootfs_path = "../rootfs/build/ubuntu-24.04.ext4"
 api_socket_dir = "/tmp/ironclaw-fc"

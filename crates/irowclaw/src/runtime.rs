@@ -1,5 +1,6 @@
 use crate::scheduler::{self, SchedulerPaths};
 use base64::Engine as _;
+use common::agent::{AgentPlan as GuestPlan, PlannedToolCall, ToolObservation};
 use common::config::{GuestConfig, JobsConfig};
 use common::proto::ironclaw::{
     agent_control, message_envelope, AgentState, Artifact, MessageEnvelope, UploadedFile,
@@ -20,9 +21,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tools::{
-    BraveSearchCredentials, BrowserActionTool, BrowserAutomationTool, BrowserTool,
-    BrowserToolConfig, CodeExecutionTool, FileReadTool, FileWriteTool, RestrictedBashTool, Tool,
-    ToolCallTool, ToolError, ToolInstallTool, ToolRegistry, ToolResult,
+    builtin_tool_names, BraveSearchCredentials, BrowserActionTool, BrowserTool, BrowserToolConfig,
+    CodeExecutionTool, FileReadTool, FileWriteTool, RestrictedBashTool, Tool, ToolCallTool,
+    ToolError, ToolInstallTool, ToolRegistry, ToolResult,
 };
 
 #[derive(Debug)]
@@ -126,14 +127,6 @@ impl Runtime {
         let allowed_domains = config.network.allowed_domains.clone();
 
         tool_registry.register(
-            "agent_browser",
-            Box::new(BrowserAutomationTool::new(
-                workspace_root.clone(),
-                allowed_domains.clone(),
-            )),
-        );
-
-        tool_registry.register(
             "browser_action",
             Box::new(BrowserActionTool::new(
                 workspace_root.clone(),
@@ -152,12 +145,7 @@ impl Runtime {
 
         tool_registry.register(
             "tool_install",
-            Box::new(ToolInstallTool::new(
-                tools_dir.clone(),
-                workspace_root.clone(),
-                timeout_secs,
-                allowed_domains.clone(),
-            )),
+            Box::new(ToolInstallTool::new(tools_dir.clone())),
         );
 
         tool_registry.register(
@@ -177,8 +165,6 @@ impl Runtime {
             "list_jobs",
             Box::new(ListJobsTool::new(config.scheduler.jobs_path.clone())),
         );
-
-        tool_registry.load_installed_tools(&tools_dir);
 
         Ok(Self {
             config,
@@ -1189,13 +1175,9 @@ fn artifact_mime_type(filename: &str) -> Option<&'static str> {
 
 const MAX_PLANNER_OBSERVATION_CHARS: usize = 12_000;
 
-#[derive(Clone, Debug, Serialize)]
-struct ToolObservation {
-    iteration: usize,
-    tool: String,
-    input: String,
-    ok: bool,
-    output: String,
+enum ToolStep {
+    Result { ok: bool, output: String },
+    Reply(Option<MessageEnvelope>),
 }
 
 #[derive(Serialize)]
@@ -1244,7 +1226,7 @@ async fn run_guest_tools_turn<T: Transport>(
             }
         };
 
-        match plan {
+        let calls = match plan {
             GuestPlan::Answer { text }
                 if delegated_task && progress_reprompts < 2 && is_progress_only_answer(&text) =>
             {
@@ -1256,138 +1238,55 @@ async fn run_guest_tools_turn<T: Transport>(
                     ok: false,
                     output: "This is only a statement of future intent. Continue the delegated task now using tools and teammates; return an answer only after the requested work and verification are complete.".to_string(),
                 });
+                continue;
             }
             GuestPlan::Answer { text } => {
                 return build_user_reply(source, cap_token, &text, runtime);
             }
-            GuestPlan::Tool { tool, input }
-                if matches!(tool.as_str(), "publish_artifact" | "share_artifact") =>
-            {
-                if let Some(path) = artifact_path_requiring_validation(&input) {
-                    let validated = observations.iter().any(|observation| {
-                        observation.ok
-                            && matches!(observation.tool.as_str(), "bash" | "code_exec")
-                            && observation.input.contains(&path)
-                    });
-                    if !validated {
-                        observations.push(ToolObservation {
-                            iteration,
-                            tool,
-                            input,
-                            ok: false,
-                            output: truncate_observation(&format!(
-                                "publish blocked: runnable source {path} has not been validated; \
+            GuestPlan::Tool { tool, input } => vec![PlannedToolCall { tool, input }],
+            GuestPlan::Tools { calls } => calls,
+        };
+        for PlannedToolCall { tool, input } in calls {
+            if let Some(path) = artifact_path_requiring_validation(&input) {
+                let validated = observations.iter().any(|observation| {
+                    observation.ok
+                        && matches!(observation.tool.as_str(), "bash" | "code_exec")
+                        && observation.input.contains(&path)
+                });
+                if !validated {
+                    observations.push(ToolObservation {
+                        iteration,
+                        tool,
+                        input,
+                        ok: false,
+                        output: truncate_observation(&format!(
+                            "publish blocked: runnable source {path} has not been validated; \
                                  run a representative compile/syntax and execution smoke test that \
                                  references this path, repair failures, then publish again"
-                            )),
-                        });
-                        continue;
-                    }
-                }
-                if tool == "share_artifact" {
-                    let result =
-                        match build_shared_artifact_input(source, cap_token, runtime, &input) {
-                            Ok(host_input) => {
-                                request_host_tool(
-                                    transport,
-                                    cap_token,
-                                    source,
-                                    "share_artifact",
-                                    &host_input,
-                                    internal_call_id,
-                                )
-                                .await
-                            }
-                            Err(err) => Err(err),
-                        };
-                    match result {
-                        Ok(output) => observations.push(ToolObservation {
-                            iteration,
-                            tool,
-                            input,
-                            ok: true,
-                            output: truncate_observation(&output),
-                        }),
-                        Err(err) => observations.push(ToolObservation {
-                            iteration,
-                            tool,
-                            input,
-                            ok: false,
-                            output: truncate_observation(&err.to_string()),
-                        }),
-                    }
-                } else {
-                    match build_artifact_reply(source, cap_token, runtime, &input) {
-                        Ok(envelope) => return Ok(envelope),
-                        Err(err) => observations.push(ToolObservation {
-                            iteration,
-                            tool,
-                            input,
-                            ok: false,
-                            output: truncate_observation(&err.to_string()),
-                        }),
-                    }
+                        )),
+                    });
+                    continue;
                 }
             }
-            GuestPlan::Tool { tool, input } if tool == "import_artifact" => {
-                let result = request_host_tool(
-                    transport,
-                    cap_token,
-                    source,
-                    &tool,
-                    &input,
-                    internal_call_id,
-                )
-                .await
-                .and_then(|output| import_host_artifact(runtime, &output));
-                let (ok, output) = match result {
-                    Ok(output) => (true, output),
-                    Err(err) => (false, err.to_string()),
-                };
-                observations.push(ToolObservation {
-                    iteration,
-                    tool,
-                    input,
-                    ok,
-                    output: truncate_observation(&output),
-                });
-            }
-            GuestPlan::Tool { tool, input }
-                if matches!(
-                    tool.as_str(),
-                    "weather" | "mcp_call" | "delegate_task" | "await_task"
-                ) =>
+            match execute_guest_tool(
+                transport,
+                cap_token,
+                source,
+                &tool,
+                &input,
+                internal_call_id,
+                runtime,
+            )
+            .await
             {
-                let result = request_host_tool(
-                    transport,
-                    cap_token,
-                    source,
-                    &tool,
-                    &input,
-                    internal_call_id,
-                )
-                .await;
-                let (ok, output) = match result {
-                    Ok(output) => (true, output),
-                    Err(err) => (false, err.to_string()),
-                };
-                observations.push(ToolObservation {
+                ToolStep::Reply(envelope) => return Ok(envelope),
+                ToolStep::Result { ok, output } => observations.push(ToolObservation {
                     iteration,
                     tool,
                     input,
                     ok,
                     output: truncate_observation(&output),
-                });
-            }
-            GuestPlan::Tool { tool, input } => {
-                let result = runtime.execute_tool_checked(&tool, &input);
-                observations.push(ToolObservation {
-                    iteration,
-                    tool,
-                    input,
-                    ok: result.ok,
-                    output: truncate_observation(&result.output),
-                });
+                }),
             }
         }
     }
@@ -1489,66 +1388,123 @@ async fn execute_single_guest_plan<T: Transport>(
 ) -> Result<Option<MessageEnvelope>, IrowclawError> {
     match plan {
         GuestPlan::Answer { text } => build_user_reply(source, cap_token, &text, runtime),
-        GuestPlan::Tool { tool, input } if tool == "publish_artifact" => {
-            build_artifact_reply(source, cap_token, runtime, &input)
+        GuestPlan::Tool { tool, input } => {
+            execute_single_guest_tool(
+                transport,
+                cap_token,
+                source,
+                PlannedToolCall { tool, input },
+                internal_call_id,
+                runtime,
+            )
+            .await
         }
-        GuestPlan::Tool { tool, input } if tool == "share_artifact" => {
-            let output = match build_shared_artifact_input(source, cap_token, runtime, &input) {
-                Ok(host_input) => request_host_tool(
+        GuestPlan::Tools { calls } => {
+            let Some(call) = calls.into_iter().next() else {
+                return build_user_reply(source, cap_token, "no tools requested", runtime);
+            };
+            execute_single_guest_tool(
+                transport,
+                cap_token,
+                source,
+                call,
+                internal_call_id,
+                runtime,
+            )
+            .await
+        }
+    }
+}
+
+async fn execute_single_guest_tool<T: Transport>(
+    transport: &mut T,
+    cap_token: &str,
+    source: &MessageEnvelope,
+    call: PlannedToolCall,
+    internal_call_id: &mut u64,
+    runtime: &mut Runtime,
+) -> Result<Option<MessageEnvelope>, IrowclawError> {
+    let PlannedToolCall { tool, input } = call;
+    match execute_guest_tool(
+        transport,
+        cap_token,
+        source,
+        &tool,
+        &input,
+        internal_call_id,
+        runtime,
+    )
+    .await
+    {
+        ToolStep::Reply(envelope) => Ok(envelope),
+        ToolStep::Result { ok, output } => build_user_reply(
+            source,
+            cap_token,
+            &if ok {
+                format!("guest tool {tool}: {output}")
+            } else {
+                format!("guest tool {tool} failed: {output}")
+            },
+            runtime,
+        ),
+    }
+}
+
+async fn execute_guest_tool<T: Transport>(
+    transport: &mut T,
+    cap_token: &str,
+    source: &MessageEnvelope,
+    tool: &str,
+    input: &str,
+    internal_call_id: &mut u64,
+    runtime: &mut Runtime,
+) -> ToolStep {
+    let result = match tool {
+        "publish_artifact" => {
+            return match build_artifact_reply(source, cap_token, runtime, input) {
+                Ok(envelope) => ToolStep::Reply(envelope),
+                Err(err) => ToolStep::Result {
+                    ok: false,
+                    output: err.to_string(),
+                },
+            };
+        }
+        "share_artifact" => match build_shared_artifact_input(source, cap_token, runtime, input) {
+            Ok(host_input) => {
+                request_host_tool(
                     transport,
                     cap_token,
                     source,
-                    "share_artifact",
+                    tool,
                     &host_input,
                     internal_call_id,
                 )
                 .await
-                .unwrap_or_else(|err| format!("{tool} failed: {err}")),
-                Err(err) => format!("{tool} failed: {err}"),
+            }
+            Err(err) => Err(err),
+        },
+        "import_artifact" => {
+            request_host_tool(transport, cap_token, source, tool, input, internal_call_id)
+                .await
+                .and_then(|output| import_host_artifact(runtime, &output))
+        }
+        "weather" | "mcp_call" | "delegate_task" | "await_task" => {
+            request_host_tool(transport, cap_token, source, tool, input, internal_call_id).await
+        }
+        _ => {
+            let result = runtime.execute_tool_checked(tool, input);
+            return ToolStep::Result {
+                ok: result.ok,
+                output: result.output,
             };
-            build_user_reply(source, cap_token, &output, runtime)
         }
-        GuestPlan::Tool { tool, input } if tool == "import_artifact" => {
-            let output = request_host_tool(
-                transport,
-                cap_token,
-                source,
-                &tool,
-                &input,
-                internal_call_id,
-            )
-            .await
-            .and_then(|output| import_host_artifact(runtime, &output))
-            .unwrap_or_else(|err| format!("{tool} failed: {err}"));
-            build_user_reply(source, cap_token, &output, runtime)
-        }
-        GuestPlan::Tool { tool, input }
-            if matches!(
-                tool.as_str(),
-                "weather" | "mcp_call" | "delegate_task" | "await_task"
-            ) =>
-        {
-            let output = request_host_tool(
-                transport,
-                cap_token,
-                source,
-                &tool,
-                &input,
-                internal_call_id,
-            )
-            .await
-            .unwrap_or_else(|err| format!("{tool} failed: {err}"));
-            build_user_reply(source, cap_token, &output, runtime)
-        }
-        GuestPlan::Tool { tool, input } => {
-            let result = runtime.execute_tool_checked(&tool, &input);
-            let output = if result.ok {
-                format!("guest tool {tool}: {}", result.output)
-            } else {
-                format!("guest tool {tool} failed: {}", result.output)
-            };
-            build_user_reply(source, cap_token, &output, runtime)
-        }
+    };
+    match result {
+        Ok(output) => ToolStep::Result { ok: true, output },
+        Err(err) => ToolStep::Result {
+            ok: false,
+            output: err.to_string(),
+        },
     }
 }
 
@@ -1738,77 +1694,19 @@ impl GuestExecutionMode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum GuestPlan {
-    Tool { tool: String, input: String },
-    Answer { text: String },
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
-enum RawGuestPlan {
-    Tool { tool: String, input: String },
-    Answer { text: String },
-}
-
 fn parse_guest_plan(raw: &str) -> Result<GuestPlan, IrowclawError> {
-    let json = extract_json_object(raw).ok_or_else(|| IrowclawError::new("missing json plan"))?;
-    let parsed: RawGuestPlan = serde_json::from_str(json)
+    let mut parsed: GuestPlan = serde_json::from_str(raw.trim())
         .map_err(|err| IrowclawError::new(format!("host plan parse failed: {err}")))?;
-    match parsed {
-        RawGuestPlan::Tool { tool, input } => Ok(GuestPlan::Tool {
-            tool: tool.trim().to_string(),
-            input,
-        }),
-        RawGuestPlan::Answer { text } => Ok(GuestPlan::Answer { text }),
-    }
-}
-
-fn extract_json_object(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
-        return Some(trimmed);
-    }
-
-    let mut start = None;
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for (idx, byte) in raw.char_indices() {
-        match byte {
-            '"' if !escaped => {
-                in_string = !in_string;
+    match &mut parsed {
+        GuestPlan::Tool { tool, .. } => *tool = tool.trim().to_string(),
+        GuestPlan::Tools { calls } => {
+            for call in calls {
+                call.tool = call.tool.trim().to_string();
             }
-            '\\' if in_string => {
-                escaped = !escaped;
-                continue;
-            }
-            '{' if !in_string => {
-                if start.is_none() {
-                    start = Some(idx);
-                }
-                depth += 1;
-            }
-            '}' if !in_string => {
-                if depth == 0 {
-                    continue;
-                }
-                depth -= 1;
-                if depth == 0 {
-                    if let Some(begin) = start {
-                        return Some(raw[begin..=idx].trim());
-                    }
-                }
-            }
-            _ => {}
         }
-        if byte != '\\' {
-            escaped = false;
-        }
+        GuestPlan::Answer { .. } => {}
     }
-
-    None
+    Ok(parsed)
 }
 
 #[derive(Clone)]
@@ -1937,26 +1835,11 @@ fn now_ms() -> Result<u64, IrowclawError> {
 }
 
 fn default_allowed_tools(config: &GuestConfig) -> Vec<String> {
-    let mut tools = vec!["browser".to_string()];
-    if config.tools.allow_file {
-        tools.push("file_read".to_string());
-        tools.push("file_write".to_string());
-    }
-    if config.tools.allow_bash {
-        tools.push("bash".to_string());
-    }
-    if config.tools.allow_browser {
-        tools.push("browser".to_string());
-        tools.push("browser_action".to_string());
-    }
-    tools.push("code_exec".to_string());
-    tools.push("tool_install".to_string());
-    tools.push("tool_call".to_string());
-    tools.push("schedule_job".to_string());
-    tools.push("list_jobs".to_string());
-    tools.push("weather".to_string());
-    tools.push("publish_artifact".to_string());
-    tools
+    builtin_tool_names(
+        config.tools.allow_file,
+        config.tools.allow_bash,
+        config.tools.allow_browser,
+    )
 }
 
 #[derive(Deserialize)]

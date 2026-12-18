@@ -569,7 +569,7 @@ async fn scheduler_trigger_wakes_and_runs_job_on_host_request() {
 }
 
 #[tokio::test]
-async fn guest_tools_turn_observes_multiple_tools_before_answering() {
+async fn guest_tools_turn_executes_a_tool_batch_before_answering() {
     let _brain_root_guard = BRAIN_ROOT_ENV_LOCK.lock().await;
     let (mut host, guest) = LocalTransport::pair(32);
     let root = std::env::temp_dir().join(format!(
@@ -629,9 +629,11 @@ async fn guest_tools_turn_observes_multiple_tools_before_answering() {
             call_id: first_request.call_id,
             ok: true,
             output: serde_json::json!({
-                "action": "tool",
-                "tool": "file_write",
-                "input": "checks/marker.txt\nloop-ok"
+                "action": "tools",
+                "calls": [
+                    {"tool": "file_write", "input": "checks/marker.txt\nloop-ok"},
+                    {"tool": "file_read", "input": "checks/marker.txt"}
+                ]
             })
             .to_string(),
         }),
@@ -654,47 +656,15 @@ async fn guest_tools_turn_observes_multiple_tools_before_answering() {
         serde_json::from_str(&second_request.input).expect("decode second plan input");
     assert_eq!(
         second_input["observations"].as_array().map(Vec::len),
-        Some(1)
+        Some(2)
     );
     assert_eq!(second_input["observations"][0]["tool"], "file_write");
     assert_eq!(second_input["observations"][0]["ok"], true);
+    assert_eq!(second_input["observations"][1]["tool"], "file_read");
+    assert_eq!(second_input["observations"][1]["output"], "loop-ok");
     host.send(envelope(
         message_envelope::Payload::ToolCallResponse(common::proto::ironclaw::ToolCallResponse {
             call_id: second_request.call_id,
-            ok: true,
-            output: serde_json::json!({
-                "action": "tool",
-                "tool": "file_read",
-                "input": "checks/marker.txt"
-            })
-            .to_string(),
-        }),
-        cap_token,
-        4,
-    ))
-    .await
-    .expect("send read plan");
-
-    let third = host
-        .recv()
-        .await
-        .expect("receive third plan request")
-        .expect("third plan envelope");
-    let third_request = match third.payload {
-        Some(message_envelope::Payload::ToolCallRequest(request)) => request,
-        other => panic!("expected third plan request, got {other:?}"),
-    };
-    let third_input: serde_json::Value =
-        serde_json::from_str(&third_request.input).expect("decode third plan input");
-    assert_eq!(
-        third_input["observations"].as_array().map(Vec::len),
-        Some(2)
-    );
-    assert_eq!(third_input["observations"][1]["tool"], "file_read");
-    assert_eq!(third_input["observations"][1]["output"], "loop-ok");
-    host.send(envelope(
-        message_envelope::Payload::ToolCallResponse(common::proto::ironclaw::ToolCallResponse {
-            call_id: third_request.call_id,
             ok: true,
             output: serde_json::json!({
                 "action": "answer",
@@ -703,7 +673,7 @@ async fn guest_tools_turn_observes_multiple_tools_before_answering() {
             .to_string(),
         }),
         cap_token,
-        5,
+        4,
     ))
     .await
     .expect("send final answer plan");

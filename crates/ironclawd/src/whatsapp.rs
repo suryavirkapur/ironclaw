@@ -3,27 +3,51 @@
 //! Event-driven: Bot connects via WebSocket, incoming messages are forwarded
 //! through a tokio mpsc channel to the main processing loop.
 
-use crate::IronclawError;
+use crate::{load_channel_transcript, save_channel_transcript, ChannelTranscript, IronclawError};
 use common::config::HostWhatsAppConfig;
 use common::transport::Transport;
-use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use wacore::types::events::Event;
-use wacore_binary::jid::Jid;
+use wacore::types::message::MessageInfo;
+use wacore_binary::jid::{Jid, JidExt};
 use waproto::whatsapp as wa;
 use whatsapp_rust::bot::Bot;
 use whatsapp_rust::Client;
 
 /// An incoming WhatsApp text message forwarded from the event handler.
+///
+/// Only messages that passed [`admit_message`] are forwarded. `sender_jid` is
+/// the conversation JID that replies are sent to (the self chat, or the
+/// allowlisted contact's direct chat).
 #[derive(Clone, Debug)]
 pub struct IncomingWhatsAppMessage {
     pub sender_jid: String,
     pub text: String,
-    pub timestamp: u64,
+}
+
+/// IDs of messages this bot sent recently, so they are never fed back in.
+static RECENT_SENT_IDS: LazyLock<Mutex<VecDeque<String>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+const RECENT_SENT_IDS_MAX: usize = 512;
+
+fn remember_sent_id(id: String) {
+    if let Ok(mut ids) = RECENT_SENT_IDS.lock() {
+        ids.push_back(id);
+        while ids.len() > RECENT_SENT_IDS_MAX {
+            ids.pop_front();
+        }
+    }
+}
+
+fn was_sent_by_bot(id: &str) -> bool {
+    RECENT_SENT_IDS
+        .lock()
+        .map(|ids| ids.iter().any(|sent| sent == id))
+        .unwrap_or(false)
 }
 
 /// Start the WhatsApp bot and return the client + incoming message receiver.
@@ -65,19 +89,27 @@ pub async fn start_whatsapp_bot(
 
     let event_tx = tx.clone();
     let auth_event_tx = auth_tx.clone();
+    let filter_config = config.clone();
+    let qr_file = session_dir.join("pairing-qr.txt");
 
     let mut bot = Bot::builder()
         .with_backend(backend)
         .with_transport_factory(whatsapp_rust::transport::TokioWebSocketTransportFactory::new())
         .with_http_client(whatsapp_rust::transport::UreqHttpClient::new())
-        .on_event(move |event, _client| {
+        .on_event(move |event, client| {
             let tx = event_tx.clone();
             let auth_tx = auth_event_tx.clone();
+            let filter_config = filter_config.clone();
+            let qr_file = qr_file.clone();
             async move {
                 match event {
                     Event::PairingQrCode { code, .. } => {
                         let _ = auth_tx.send(AuthState::QrShown);
-                        tracing::info!("whatsapp: scan this qr code to login");
+                        tracing::info!(
+                            "whatsapp: scan this qr code to login (raw data in {})",
+                            qr_file.display()
+                        );
+                        write_private_file(&qr_file, &code);
                         if let Err(err) = qr2term::print_qr(&code) {
                             tracing::error!("whatsapp qr render failed: {err}");
                             println!("QR data (scan manually): {code}");
@@ -85,6 +117,7 @@ pub async fn start_whatsapp_bot(
                     }
                     Event::PairSuccess(ref pair_success) => {
                         let _ = auth_tx.send(AuthState::Paired);
+                        let _ = std::fs::remove_file(&qr_file);
                         tracing::info!(
                             "whatsapp: paired successfully with {} ({})",
                             pair_success.id,
@@ -100,14 +133,24 @@ pub async fn start_whatsapp_bot(
                         tracing::info!("whatsapp: connected");
                     }
                     Event::Message(ref msg, ref info) => {
+                        if was_sent_by_bot(&info.id) {
+                            return;
+                        }
                         let text = extract_text_from_message(msg);
                         if let Some(text) = text {
-                            let sender_jid = info.source.sender.to_string();
-                            let timestamp = info.timestamp.timestamp() as u64;
+                            let own_pn = client.get_pn().await;
+                            let own_lid = client.get_lid().await;
+                            let Some(reply_jid) = admit_message(
+                                &filter_config,
+                                info,
+                                own_pn.as_ref(),
+                                own_lid.as_ref(),
+                            ) else {
+                                return;
+                            };
                             let incoming = IncomingWhatsAppMessage {
-                                sender_jid,
+                                sender_jid: reply_jid,
                                 text,
-                                timestamp,
                             };
                             if tx.send(incoming).await.is_err() {
                                 tracing::warn!("whatsapp message channel closed");
@@ -172,6 +215,22 @@ pub async fn start_whatsapp_bot(
     Ok((client, rx))
 }
 
+/// Write the current pairing QR payload so headless runs can render it.
+fn write_private_file(path: &StdPath, contents: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let result = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut file| file.write_all(contents.as_bytes()));
+    if let Err(err) = result {
+        tracing::warn!("whatsapp qr file write failed: {err}");
+    }
+}
+
 /// Extract text content from a WhatsApp message.
 fn extract_text_from_message(msg: &wa::Message) -> Option<String> {
     if let Some(ref text) = msg.conversation {
@@ -201,31 +260,85 @@ pub async fn send_whatsapp_message(
             conversation: Some(chunk),
             ..Default::default()
         };
-        client
+        let id = client
             .send_message(jid.clone(), message)
             .await
             .map_err(|err| IronclawError::new(format!("whatsapp send failed: {err}")))?;
+        remember_sent_id(id);
     }
     Ok(())
 }
 
-/// Check if a sender JID is in the allowlist.
-pub fn is_allowed(config: &HostWhatsAppConfig, sender_jid: &str) -> bool {
-    if config.allowlist.is_empty() {
-        return config.self_chat_enabled;
+/// Decide whether an incoming message should reach the agent, and if so
+/// return the conversation JID to reply to.
+///
+/// The bot runs as a linked device on a personal account, so it sees every
+/// chat. Only two kinds of message are admitted:
+/// - the owner's own "Message yourself" chat, when `self_chat_enabled`;
+/// - direct (non-group) messages from a sender on `allowlist`.
+///
+/// Groups, broadcasts, status updates, and the owner's messages to other
+/// people are always ignored.
+pub fn admit_message(
+    config: &HostWhatsAppConfig,
+    info: &MessageInfo,
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+) -> Option<String> {
+    let source = &info.source;
+    let chat = &source.chat;
+    if source.is_group
+        || chat.is_group()
+        || chat.is_broadcast_list()
+        || chat.is_status_broadcast()
+        || source.broadcast_list_owner.is_some()
+    {
+        return None;
     }
-    // Extract the phone number part from JID.
-    // Example: "15551234567" from "15551234567@s.whatsapp.net".
-    let sender_number = sender_jid
+
+    if source.is_from_me {
+        let is_self_chat = own_pn.is_some_and(|pn| chat.is_same_user_as(pn))
+            || own_lid.is_some_and(|lid| chat.is_same_user_as(lid));
+        if is_self_chat && config.self_chat_enabled {
+            return Some(chat.to_non_ad().to_string());
+        }
+        return None;
+    }
+
+    let candidates = [Some(&source.sender), source.sender_alt.as_ref()];
+    if candidates
+        .into_iter()
+        .flatten()
+        .any(|jid| is_allowlisted(config, jid.user_base()))
+    {
+        return Some(chat.to_non_ad().to_string());
+    }
+    tracing::debug!(
+        "whatsapp message ignored from {} (not on allowlist)",
+        source.sender
+    );
+    None
+}
+
+/// Exact match of a JID user part against the allowlist. Entries may be
+/// phone numbers in any common format ("+1 555-123-4567") or LID user ids.
+fn is_allowlisted(config: &HostWhatsAppConfig, user: &str) -> bool {
+    let user = normalize_number(user);
+    !user.is_empty()
+        && config
+            .allowlist
+            .iter()
+            .any(|allowed| normalize_number(allowed) == user)
+}
+
+fn normalize_number(value: &str) -> String {
+    value
         .split('@')
         .next()
-        .unwrap_or(sender_jid)
-        .replace([' ', '-', '+'], "");
-
-    config.allowlist.iter().any(|allowed| {
-        let normalized_allowed = allowed.replace([' ', '-', '+'], "");
-        sender_number.contains(&normalized_allowed) || normalized_allowed.contains(&sender_number)
-    })
+        .unwrap_or(value)
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '+' | '(' | ')'))
+        .collect()
 }
 
 /// Check if WhatsApp should be enabled.
@@ -265,8 +378,6 @@ enum AuthState {
 // Session & transcript persistence
 // ---------------------------------------------------------------------------
 
-const WHATSAPP_TRANSCRIPT_MAX_TURNS: usize = 50;
-
 /// WhatsApp conversation session.
 pub struct WhatsAppSession {
     pub sender_jid: String,
@@ -276,7 +387,6 @@ pub struct WhatsAppSession {
     pub transport: Option<Box<dyn Transport>>,
     pub transcript: WhatsAppTranscript,
     pub transcript_path: PathBuf,
-    pub runtime_banner_sent: bool,
     pub guest_sleeping: bool,
     pub transport_failures: u32,
     pub last_user_message_ms: u64,
@@ -286,7 +396,7 @@ impl WhatsAppSession {
     pub fn load(sender_jid: &str, users_root: &StdPath) -> Result<Self, IronclawError> {
         let session_id = jid_to_session_id(sender_jid);
         let transcript_path = whatsapp_transcript_path(users_root, &session_id);
-        let transcript = load_whatsapp_transcript(&transcript_path)?;
+        let transcript = load_channel_transcript(&transcript_path)?;
         Ok(Self {
             sender_jid: sender_jid.to_string(),
             user_id: "owner".to_string(),
@@ -295,7 +405,6 @@ impl WhatsAppSession {
             transport: None,
             transcript,
             transcript_path,
-            runtime_banner_sent: false,
             guest_sleeping: false,
             transport_failures: 0,
             last_user_message_ms: 0,
@@ -308,7 +417,7 @@ impl WhatsAppSession {
         timestamp_ms: u64,
     ) -> Result<(), IronclawError> {
         self.transcript.push("user", text, timestamp_ms);
-        save_whatsapp_transcript(&self.transcript_path, &self.transcript)
+        save_channel_transcript(&self.transcript_path, &self.transcript)
     }
 
     pub fn append_assistant_message(
@@ -317,27 +426,7 @@ impl WhatsAppSession {
         timestamp_ms: u64,
     ) -> Result<(), IronclawError> {
         self.transcript.push("assistant", text, timestamp_ms);
-        save_whatsapp_transcript(&self.transcript_path, &self.transcript)
-    }
-
-    pub fn prompt_history(&self) -> Vec<crate::llm_client::ConversationMessage> {
-        self.transcript
-            .messages
-            .iter()
-            .map(|m| crate::llm_client::ConversationMessage {
-                role: m.role.clone(),
-                text: m.text.clone(),
-            })
-            .collect()
-    }
-
-    pub fn user_messages(&self) -> Vec<String> {
-        self.transcript
-            .messages
-            .iter()
-            .filter(|m| m.role == "user")
-            .map(|m| m.text.clone())
-            .collect()
+        save_channel_transcript(&self.transcript_path, &self.transcript)
     }
 
     pub fn transport_backoff(&self) -> std::time::Duration {
@@ -357,60 +446,10 @@ fn jid_to_session_id(jid: &str) -> String {
     format!("whatsapp-{slug}")
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct WhatsAppTranscript {
-    pub messages: Vec<WhatsAppTranscriptMessage>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct WhatsAppTranscriptMessage {
-    pub role: String,
-    pub text: String,
-    pub timestamp_ms: u64,
-}
-
-impl WhatsAppTranscript {
-    pub fn push(&mut self, role: &str, text: &str, timestamp_ms: u64) {
-        self.messages.push(WhatsAppTranscriptMessage {
-            role: role.to_string(),
-            text: text.to_string(),
-            timestamp_ms,
-        });
-        let max_messages = WHATSAPP_TRANSCRIPT_MAX_TURNS.saturating_mul(2);
-        if self.messages.len() > max_messages {
-            let trim = self.messages.len().saturating_sub(max_messages);
-            self.messages.drain(0..trim);
-        }
-    }
-}
+pub type WhatsAppTranscript = ChannelTranscript;
 
 fn whatsapp_transcript_path(users_root: &StdPath, session_id: &str) -> PathBuf {
     users_root.join(session_id).join("whatsapp.transcript.json")
-}
-
-fn load_whatsapp_transcript(path: &StdPath) -> Result<WhatsAppTranscript, IronclawError> {
-    if !path.exists() {
-        return Ok(WhatsAppTranscript::default());
-    }
-    let raw = std::fs::read_to_string(path)
-        .map_err(|err| IronclawError::new(format!("whatsapp transcript read failed: {err}")))?;
-    let transcript: WhatsAppTranscript = serde_json::from_str(&raw)
-        .map_err(|err| IronclawError::new(format!("whatsapp transcript decode failed: {err}")))?;
-    Ok(transcript)
-}
-
-fn save_whatsapp_transcript(
-    path: &StdPath,
-    transcript: &WhatsAppTranscript,
-) -> Result<(), IronclawError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| IronclawError::new(format!("whatsapp transcript dir failed: {err}")))?;
-    }
-    let data = serde_json::to_string_pretty(transcript)
-        .map_err(|err| IronclawError::new(format!("whatsapp transcript encode failed: {err}")))?;
-    std::fs::write(path, format!("{data}\n"))
-        .map_err(|err| IronclawError::new(format!("whatsapp transcript write failed: {err}")))
 }
 
 /// Split a long message into chunks.
@@ -432,13 +471,6 @@ fn split_whatsapp_chunks(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -454,7 +486,7 @@ mod tests {
             transcript.push("user", &format!("u{idx}"), idx);
             transcript.push("assistant", &format!("a{idx}"), idx);
         }
-        let max = WHATSAPP_TRANSCRIPT_MAX_TURNS * 2;
+        let max = crate::CHANNEL_TRANSCRIPT_MAX_TURNS * 2;
         assert_eq!(transcript.messages.len(), max);
         assert_eq!(
             transcript.messages.first().map(|m| m.text.clone()),
@@ -462,35 +494,102 @@ mod tests {
         );
     }
 
-    #[test]
-    fn is_allowed_with_empty_allowlist_and_self_chat() {
-        let config = HostWhatsAppConfig {
-            allowlist: vec![],
-            self_chat_enabled: true,
-            ..Default::default()
-        };
-        assert!(is_allowed(&config, "15551234567@s.whatsapp.net"));
+    fn info(chat: &str, sender: &str, is_from_me: bool, is_group: bool) -> MessageInfo {
+        let mut info = MessageInfo::default();
+        info.source.chat = chat.parse().expect("chat jid");
+        info.source.sender = sender.parse().expect("sender jid");
+        info.source.is_from_me = is_from_me;
+        info.source.is_group = is_group;
+        info
+    }
+
+    fn own_pn() -> Jid {
+        "15550000000@s.whatsapp.net".parse().expect("own jid")
     }
 
     #[test]
-    fn is_allowed_with_empty_allowlist_no_self_chat() {
-        let config = HostWhatsAppConfig {
-            allowlist: vec![],
+    fn admits_self_chat_only_when_enabled() {
+        let msg = info(
+            "15550000000@s.whatsapp.net",
+            "15550000000:3@s.whatsapp.net",
+            true,
+            false,
+        );
+        let enabled = HostWhatsAppConfig::default();
+        assert_eq!(
+            admit_message(&enabled, &msg, Some(&own_pn()), None),
+            Some("15550000000@s.whatsapp.net".to_string())
+        );
+        let disabled = HostWhatsAppConfig {
             self_chat_enabled: false,
             ..Default::default()
         };
-        assert!(!is_allowed(&config, "15551234567@s.whatsapp.net"));
+        assert_eq!(admit_message(&disabled, &msg, Some(&own_pn()), None), None);
     }
 
     #[test]
-    fn is_allowed_with_allowlist() {
+    fn ignores_owner_messages_to_other_people() {
+        let msg = info(
+            "15551234567@s.whatsapp.net",
+            "15550000000@s.whatsapp.net",
+            true,
+            false,
+        );
         let config = HostWhatsAppConfig {
-            allowlist: vec!["+15551234567".to_string(), "+10987654321".to_string()],
-            self_chat_enabled: false,
+            allowlist: vec!["+15551234567".to_string()],
             ..Default::default()
         };
-        assert!(is_allowed(&config, "15551234567@s.whatsapp.net"));
-        assert!(!is_allowed(&config, "19999999999@s.whatsapp.net"));
+        assert_eq!(admit_message(&config, &msg, Some(&own_pn()), None), None);
+    }
+
+    #[test]
+    fn ignores_strangers_with_empty_allowlist() {
+        let msg = info(
+            "15551234567@s.whatsapp.net",
+            "15551234567@s.whatsapp.net",
+            false,
+            false,
+        );
+        let config = HostWhatsAppConfig::default();
+        assert_eq!(admit_message(&config, &msg, Some(&own_pn()), None), None);
+    }
+
+    #[test]
+    fn admits_allowlisted_direct_messages_exactly() {
+        let msg = info(
+            "15551234567@s.whatsapp.net",
+            "15551234567@s.whatsapp.net",
+            false,
+            false,
+        );
+        let config = HostWhatsAppConfig {
+            allowlist: vec!["+1 555-123-4567".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            admit_message(&config, &msg, Some(&own_pn()), None),
+            Some("15551234567@s.whatsapp.net".to_string())
+        );
+        let prefix_only = HostWhatsAppConfig {
+            allowlist: vec!["1555".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(admit_message(&prefix_only, &msg, Some(&own_pn()), None), None);
+    }
+
+    #[test]
+    fn ignores_groups_even_from_allowlisted_senders() {
+        let msg = info(
+            "120363000000000000@g.us",
+            "15551234567@s.whatsapp.net",
+            false,
+            true,
+        );
+        let config = HostWhatsAppConfig {
+            allowlist: vec!["15551234567".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(admit_message(&config, &msg, Some(&own_pn()), None), None);
     }
 
     #[test]

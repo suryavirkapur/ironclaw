@@ -1,0 +1,268 @@
+use serde_json::{json, Value};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+impl ToolSpec {
+    pub fn new(name: impl Into<String>, description: impl Into<String>, parameters: Value) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            parameters,
+        }
+    }
+}
+
+pub fn builtin_tool_names(allow_file: bool, allow_bash: bool, allow_browser: bool) -> Vec<String> {
+    let mut names = [
+        "code_exec",
+        "tool_install",
+        "tool_call",
+        "schedule_job",
+        "list_jobs",
+        "weather",
+        "publish_artifact",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    if allow_file {
+        names.extend(["file_read".to_string(), "file_write".to_string()]);
+    }
+    if allow_bash {
+        names.push("bash".to_string());
+    }
+    if allow_browser {
+        names.extend(["browser".to_string(), "browser_action".to_string()]);
+    }
+    names
+}
+
+pub fn tool_spec(name: &str) -> ToolSpec {
+    let (description, parameters) = match name {
+        "file_read" => (
+            "Read a UTF-8 file from the Firecracker guest workspace.",
+            object(json!({"path": {"type": "string", "description": "Workspace-relative path"}}), &["path"]),
+        ),
+        "file_write" => (
+            "Write text to a file in the Firecracker guest workspace.",
+            object(
+                json!({
+                    "path": {"type": "string", "description": "Workspace-relative path"},
+                    "contents": {"type": "string"}
+                }),
+                &["path", "contents"],
+            ),
+        ),
+        "bash" => (
+            "Run a shell command as root inside the Firecracker guest.",
+            object(json!({"command": {"type": "string"}}), &["command"]),
+        ),
+        "code_exec" => (
+            "Execute Python, JavaScript, or shell code inside the Firecracker guest workspace.",
+            object(
+                json!({
+                    "language": {"type": "string", "enum": ["python", "python3", "javascript", "node", "bash", "sh"]},
+                    "code": {"type": "string"},
+                    "stdin": {"type": ["string", "null"]}
+                }),
+                &["language", "code"],
+            ),
+        ),
+        "tool_install" => (
+            "Install a reusable script tool inside the persistent Firecracker guest.",
+            object(
+                json!({
+                    "name": {"type": "string"},
+                    "language": {"type": "string", "enum": ["python", "python3", "javascript", "node", "bash", "sh"]},
+                    "code": {"type": "string"},
+                    "description": {"type": "string"}
+                }),
+                &["name", "language", "code"],
+            ),
+        ),
+        "tool_call" => (
+            "Call a reusable tool previously installed in the Firecracker guest.",
+            object(
+                json!({
+                    "name": {"type": "string"},
+                    "args": {"type": "string", "description": "Text passed to the tool on stdin"}
+                }),
+                &["name"],
+            ),
+        ),
+        "schedule_job" => (
+            "Create or update a cron-scheduled job executed inside the Firecracker guest.",
+            object(
+                json!({
+                    "id": {"type": "string"},
+                    "schedule": {
+                        "type": "string",
+                        "description": "One five-field cron expression. Every N minutes must use */N * * * * (for example, every 10 minutes is */10 * * * *). Do not create separate minute-offset jobs."
+                    },
+                    "description": {"type": "string"},
+                    "task": {"type": "string", "description": "Shell command run inside the guest"}
+                }),
+                &["id", "schedule", "task"],
+            ),
+        ),
+        "list_jobs" => (
+            "List cron jobs configured inside the Firecracker guest.",
+            object(json!({}), &[]),
+        ),
+        "weather" => (
+            "Fetch live weather from the allowlisted weather service without fallback data.",
+            object(
+                json!({"cities": {"type": "array", "items": {"type": "string"}, "minItems": 1}}),
+                &["cities"],
+            ),
+        ),
+        "publish_artifact" => (
+            "Send an existing supported guest-workspace file to the user as an attachment. Use this after file_write whenever the user asks to receive or download the file.",
+            artifact_schema(),
+        ),
+        "share_artifact" => (
+            "Upload an immutable content-addressed copy of a workspace file without completing the current A2A task. Pass the returned artifact_id in a delegated task's input so that the child can import and verify the exact bytes.",
+            artifact_schema(),
+        ),
+        "browser" => (
+            "Search the live web or fetch an HTTP(S) page from inside the Firecracker guest. Use search first for current facts, then fetch an authoritative result URL. Never answer a current-fact question from model memory when this tool is available.",
+            object(
+                json!({
+                    "action": {"type": "string", "enum": ["search", "fetch"]},
+                    "query": {"type": "string", "description": "Required when action is search"},
+                    "url": {"type": "string", "description": "Required when action is fetch"}
+                }),
+                &["action"],
+            ),
+        ),
+        "browser_action" => (
+            "Perform a browser action inside the Firecracker guest.",
+            permissive_object(
+                json!({
+                    "action": {"type": "string"}, "url": {"type": "string"},
+                    "ref": {"type": "string"}, "text": {"type": "string"},
+                    "key": {"type": "string"}, "interactive": {"type": "boolean"},
+                    "compact": {"type": "boolean"}, "depth": {"type": "integer"},
+                    "selector": {"type": "string"}, "path": {"type": "string"}
+                }),
+                &["action"],
+            ),
+        ),
+        "mcp_call" => (
+            "Call one MCP tool explicitly granted to this agent. Credentials remain on the host.",
+            object(
+                json!({
+                    "server": {"type": "string"}, "tool": {"type": "string"},
+                    "arguments": {"type": "object", "additionalProperties": true}
+                }),
+                &["server", "tool", "arguments"],
+            ),
+        ),
+        "delegate_task" => (
+            "Delegate a durable child task to an authorized specialist agent. Use await_task afterward when the parent result depends on the specialist's output.",
+            object(
+                json!({
+                    "assignee": {"type": "string"}, "skill": {"type": "string"},
+                    "input": {"type": "object", "additionalProperties": true}
+                }),
+                &["assignee", "skill", "input"],
+            ),
+        ),
+        "await_task" => (
+            "Wait for a child task created by this agent to finish and return its complete durable task record.",
+            object(
+                json!({
+                    "task_id": {"type": "string"},
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300}
+                }),
+                &["task_id"],
+            ),
+        ),
+        "import_artifact" => (
+            "Import a content-addressed artifact from an authorized related task into this private workspace.",
+            object(
+                json!({
+                    "artifact_id": {"type": "string", "description": "Artifact id returned by await_task"},
+                    "destination": {"type": "string", "description": "Optional workspace-relative destination path"}
+                }),
+                &["artifact_id"],
+            ),
+        ),
+        _ => (
+            "Run an allowlisted custom tool inside the Firecracker guest.",
+            object(json!({"input": {"type": "string"}}), &["input"]),
+        ),
+    };
+    ToolSpec::new(name, description, parameters)
+}
+
+fn artifact_schema() -> Value {
+    object(
+        json!({
+            "path": {"type": "string", "description": "Workspace-relative artifact path"},
+            "caption": {"type": "string"}
+        }),
+        &["path"],
+    )
+}
+
+fn object(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false
+    })
+}
+
+fn permissive_object(properties: Value, required: &[&str]) -> Value {
+    let mut schema = object(properties, required);
+    schema["additionalProperties"] = json!(true);
+    schema
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_builtin_has_an_object_schema() {
+        for name in [
+            "file_read",
+            "file_write",
+            "bash",
+            "code_exec",
+            "tool_install",
+            "tool_call",
+            "schedule_job",
+            "list_jobs",
+            "weather",
+            "publish_artifact",
+            "share_artifact",
+            "browser",
+            "browser_action",
+            "mcp_call",
+            "delegate_task",
+            "await_task",
+            "import_artifact",
+        ] {
+            let spec = tool_spec(name);
+            assert_eq!(spec.name, name);
+            assert!(!spec.description.is_empty());
+            assert_eq!(spec.parameters["type"], "object");
+        }
+    }
+
+    #[test]
+    fn enabled_builtin_names_follow_capability_flags() {
+        let names = builtin_tool_names(true, false, true);
+        assert!(names.iter().any(|name| name == "file_read"));
+        assert!(!names.iter().any(|name| name == "bash"));
+        assert!(names.iter().any(|name| name == "browser"));
+        assert!(names.iter().any(|name| name == "browser_action"));
+    }
+}

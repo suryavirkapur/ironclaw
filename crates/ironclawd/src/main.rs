@@ -19,6 +19,9 @@ use axum::routing::{get, post};
 use axum::Json;
 use axum::Router;
 use base64::Engine as _;
+use common::agent::{
+    AgentPlan as ToolPlan, PlannedToolCall, ToolObservation as ToolLoopObservation,
+};
 use common::config::{GuestConfig, HostConfig, HostExecutionMode};
 #[cfg(feature = "firecracker")]
 use common::firecracker::{FirecrackerManager, FirecrackerManagerConfig};
@@ -27,15 +30,13 @@ use common::logging::{init_logging, LoggingConfig, LoggingHandle};
 use common::proto::ironclaw::{
     agent_control, message_envelope, AgentControl, Artifact, MessageEnvelope, UploadedFile,
 };
-use common::slack::{
-    parse_slack_message, validate_slack_signature, SlackResponse, SlackUrlVerification,
-};
+use common::slack::{parse_slack_message, SlackResponse, SlackUrlVerification};
 use daemon::GatewayCommand;
 use farm::{FarmRegistry, FarmTask, TaskLedger, TaskState};
 use futures::{SinkExt, StreamExt};
 use host_tools::{run_host_tool, truncate_tool_output};
 use include_dir::{include_dir, Dir};
-use llm_client::{ConversationMessage, LlmClient, ToolLoopObservation, ToolPlan};
+use llm_client::{ConversationMessage, LlmClient};
 use memory::{
     build_memory_block, forget_memories_by_query, forget_memory_by_id, initialize_schema,
     list_pinned_memories, maybe_summarize_session, redact_secrets, retrieve_memories,
@@ -64,7 +65,7 @@ use whatsapp::should_enable_whatsapp;
 static UI_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../ui");
 const TELEGRAM_CHUNK_MAX_CHARS: usize = 4096;
 const MAX_INBOUND_FILE_BYTES: usize = 8 * 1024 * 1024;
-const TELEGRAM_TRANSCRIPT_MAX_TURNS: usize = 50;
+const CHANNEL_TRANSCRIPT_MAX_TURNS: usize = 50;
 const TELEGRAM_RETRY_MAX_ATTEMPTS: usize = 2;
 const MEMORY_RETRIEVAL_LIMIT: usize = 10;
 const MEMORY_PROMPT_BUDGET_CHARS: usize = 3200;
@@ -1168,7 +1169,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, query: WsQuery) {
                                 session_id
                             );
                             let wake_result = send_agent_control(
-                                &mut transport,
+                                transport.as_mut(),
                                 &user_id,
                                 &session_id,
                                 msg_id,
@@ -1247,7 +1248,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, query: WsQuery) {
                     last_user_activity = std::time::Instant::now();
                     if guest_sleeping {
                         if send_agent_control(
-                            &mut transport,
+                            transport.as_mut(),
                             &user_id,
                             &session_id,
                             msg_id,
@@ -1285,7 +1286,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, query: WsQuery) {
                             envelope.payload.clone()
                         {
                             if let Err(err) = handle_guest_job_trigger(
-                                &mut transport,
+                                transport.as_mut(),
                                 &user_id,
                                 &session_id,
                                 &mut msg_id,
@@ -1312,33 +1313,19 @@ async fn handle_socket(socket: WebSocket, state: AppState, query: WsQuery) {
                         if let Some(message_envelope::Payload::ToolCallRequest(req)) =
                             envelope.payload.clone()
                         {
-                            let (ok, output) = execute_requested_host_tool(
+                            if let Err(err) = execute_and_respond_host_tool(
+                                transport.as_mut(),
                                 &state,
                                 &tool_user_id,
                                 &envelope.session_id,
+                                &envelope,
                                 &req,
                                 &host_allowed_tools,
                                 None,
                                 None,
                             )
-                            .await;
-
-                            let resp = MessageEnvelope {
-                                user_id: envelope.user_id,
-                                session_id: envelope.session_id,
-                                msg_id: envelope.msg_id,
-                                timestamp_ms: envelope.timestamp_ms,
-                                cap_token: String::new(),
-                                payload: Some(message_envelope::Payload::ToolCallResponse(
-                                    common::proto::ironclaw::ToolCallResponse {
-                                        call_id: req.call_id,
-                                        ok,
-                                        output,
-                                    },
-                                )),
-                            };
-
-                            if let Err(err) = transport.send(resp).await {
+                            .await
+                            {
                                 tracing::error!("tool response send failed: {err}");
                                 break;
                             }
@@ -1376,7 +1363,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, query: WsQuery) {
                         session_id
                     );
                     let sleep_result = send_agent_control(
-                        &mut transport,
+                        transport.as_mut(),
                         &user_id,
                         &session_id,
                         msg_id,
@@ -1395,7 +1382,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, query: WsQuery) {
     }
 
     let _ = send_agent_control(
-        &mut transport,
+        transport.as_mut(),
         &user_id,
         &session_id,
         msg_id,
@@ -1411,7 +1398,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, query: WsQuery) {
 }
 
 async fn send_agent_control(
-    transport: &mut Box<dyn common::transport::Transport>,
+    transport: &mut dyn common::transport::Transport,
     user_id: &str,
     session_id: &str,
     msg_id: u64,
@@ -1435,7 +1422,7 @@ async fn send_agent_control(
 }
 
 async fn handle_guest_job_trigger(
-    transport: &mut Box<dyn common::transport::Transport>,
+    transport: &mut dyn common::transport::Transport,
     user_id: &str,
     session_id: &str,
     msg_id: &mut u64,
@@ -1520,7 +1507,7 @@ async fn handle_guest_job_trigger(
 }
 
 async fn run_scheduled_job_via_guest(
-    transport: &mut Box<dyn common::transport::Transport>,
+    transport: &mut dyn common::transport::Transport,
     user_id: &str,
     session_id: &str,
     call_id: u64,
@@ -1755,35 +1742,20 @@ async fn dispatch_farm_task(state: &AppState, task: &FarmTask) -> Result<(), Iro
                 .await
                 .map_err(|err| IronclawError::new(format!("A2A task receive failed: {err}")))?
                 .ok_or_else(|| IronclawError::new("A2A agent transport closed"))?;
-            match envelope.payload {
+            match envelope.payload.clone() {
                 Some(message_envelope::Payload::ToolCallRequest(request)) => {
-                    let (ok, output) = execute_requested_host_tool(
+                    execute_and_respond_host_tool(
+                        transport.as_mut(),
                         state,
                         &task.assignee,
                         &task.context_id,
+                        &envelope,
                         &request,
                         &allowed_tools,
                         None,
                         Some(&task.id),
                     )
-                    .await;
-                    transport
-                        .send(MessageEnvelope {
-                            user_id: task.assignee.clone(),
-                            session_id: task.context_id.clone(),
-                            msg_id: envelope.msg_id,
-                            timestamp_ms: now_ms().unwrap_or(0),
-                            cap_token: String::new(),
-                            payload: Some(message_envelope::Payload::ToolCallResponse(
-                                common::proto::ironclaw::ToolCallResponse {
-                                    call_id: request.call_id,
-                                    ok,
-                                    output,
-                                },
-                            )),
-                        })
-                        .await
-                        .map_err(|err| IronclawError::new(err.to_string()))?;
+                    .await?;
                 }
                 Some(message_envelope::Payload::Artifact(artifact)) => {
                     let record = state
@@ -2078,15 +2050,12 @@ async fn webhook_handler(
     })?;
 
     match channel.as_str() {
-        "slack" => handle_slack_webhook(&body, &headers).await,
+        "slack" => handle_slack_webhook(&body).await,
         _ => Ok(Json(WebhookResponse { accepted: true }).into_response()),
     }
 }
 
-async fn handle_slack_webhook(
-    body: &str,
-    headers: &HeaderMap,
-) -> Result<Response, (StatusCode, String)> {
+async fn handle_slack_webhook(body: &str) -> Result<Response, (StatusCode, String)> {
     if let Ok(url_verification) = serde_json::from_str::<SlackUrlVerification>(body) {
         if url_verification.type_ == "url_verification" {
             return Ok(Json(serde_json::json!({
@@ -2359,7 +2328,7 @@ fn summarize_telegram_session_memory(
     session: &TelegramSession,
 ) -> Result<(), IronclawError> {
     let conn = open_memory_db(state, &session.user_id)?;
-    let user_messages = session.user_messages();
+    let user_messages = session.transcript.user_messages();
     let _ = maybe_summarize_session(
         &conn,
         &session.user_id,
@@ -2544,9 +2513,6 @@ async fn host_plan_tool_response(
                 return tool_plan_to_json(&plan);
             }
         }
-        if let Some(plan) = deterministic_guest_tools_plan(&request.user_text, allowed_tools) {
-            return tool_plan_to_json(&plan);
-        }
     } else if let Some(plan) = deterministic_await_a2a_plan(&request.observations, allowed_tools) {
         return tool_plan_to_json(&plan);
     }
@@ -2564,9 +2530,10 @@ async fn host_plan_tool_response(
         memory_block.push_str(&organization);
     }
     const HOST_PLANNER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+    let tool_specs = tool_specs_for_agent(state, user_id, allowed_tools);
     let planning = state.llm_client.plan_tool_or_answer(
         &request.user_text,
-        allowed_tools,
+        &tool_specs,
         Some(memory_block.as_str()),
         history,
         Some(&request.observations),
@@ -2717,6 +2684,46 @@ async fn execute_requested_host_tool(
         .await
     };
     finalize_requested_host_tool_response(&request.tool, result)
+}
+
+async fn execute_and_respond_host_tool(
+    transport: &mut dyn common::transport::Transport,
+    state: &AppState,
+    user_id: &str,
+    session_id: &str,
+    envelope: &MessageEnvelope,
+    request: &common::proto::ironclaw::ToolCallRequest,
+    allowed_tools: &[String],
+    history: Option<&[ConversationMessage]>,
+    active_task_id: Option<&str>,
+) -> Result<(), IronclawError> {
+    let (ok, output) = execute_requested_host_tool(
+        state,
+        user_id,
+        session_id,
+        request,
+        allowed_tools,
+        history,
+        active_task_id,
+    )
+    .await;
+    transport
+        .send(MessageEnvelope {
+            user_id: envelope.user_id.clone(),
+            session_id: envelope.session_id.clone(),
+            msg_id: envelope.msg_id,
+            timestamp_ms: envelope.timestamp_ms,
+            cap_token: String::new(),
+            payload: Some(message_envelope::Payload::ToolCallResponse(
+                common::proto::ironclaw::ToolCallResponse {
+                    call_id: request.call_id,
+                    ok,
+                    output,
+                },
+            )),
+        })
+        .await
+        .map_err(|err| IronclawError::new(format!("tool response send failed: {err}")))
 }
 
 fn finalize_requested_host_tool_response(
@@ -3008,6 +3015,33 @@ fn agent_organization_context(registry: &farm::FarmRegistry, agent_id: &str) -> 
         "Organization chart (authoritative): You are {} ({}) with agent id `{}`.",
         agent.manifest.name, agent.manifest.role, agent.manifest.id
     )];
+    if !agent.manifest.skills.is_empty() {
+        lines.push("Your skills:".to_string());
+        lines.extend(
+            agent
+                .manifest
+                .skills
+                .iter()
+                .map(|skill| format!("- `{}`: {}", skill.id, skill.description)),
+        );
+    }
+    if !agent.manifest.wasm_tools.is_empty() {
+        lines.push("Your custom tools:".to_string());
+        lines.extend(agent.manifest.wasm_tools.iter().map(|tool| {
+            format!(
+                "- `{}`: {} Input schema: {}",
+                tool.id, tool.description, tool.input_schema
+            )
+        }));
+    }
+    if !agent.manifest.mcp.is_empty() {
+        lines.push("Authorized MCP routes (call with mcp_call):".to_string());
+        for server in &agent.manifest.mcp {
+            for tool in &server.tools {
+                lines.push(format!("- server=`{}`, tool=`{}`", server.id, tool));
+            }
+        }
+    }
     for record in registry.agents() {
         let manager = record
             .manifest
@@ -3118,96 +3152,8 @@ fn deterministic_await_a2a_plan(
     })
 }
 
-fn deterministic_guest_tools_plan(user_text: &str, allowed_tools: &[String]) -> Option<ToolPlan> {
-    let text = user_text.trim();
-
-    // Heuristic: when the user explicitly asks to run a shell command, force bash.
-    // This avoids the planner "answering" instead of executing.
-    if let Some(cmd) = text.strip_prefix("run ") {
-        if allowed_tools.iter().any(|tool| tool == "bash") {
-            let cmd = cmd.trim();
-            if !cmd.is_empty() {
-                return Some(ToolPlan::Tool {
-                    tool: "bash".to_string(),
-                    input: cmd.to_string(),
-                });
-            }
-        }
-    }
-
-    // Also handle common direct shell commands.
-    for prefix in ["cat ", "ls", "pwd", "whoami", "uname"] {
-        if text.starts_with(prefix) {
-            if allowed_tools.iter().any(|tool| tool == "bash") {
-                return Some(ToolPlan::Tool {
-                    tool: "bash".to_string(),
-                    input: text.to_string(),
-                });
-            }
-        }
-    }
-
-    let text = user_text.trim_start();
-    let rest = text.strip_prefix("TOOLTEST ")?;
-
-    if let Some(write_rest) = rest.strip_prefix("WRITE ") {
-        if !allowed_tools.iter().any(|tool| tool == "file_write") {
-            return Some(ToolPlan::Answer {
-                text: "tooltest write unavailable: file_write is not allowed".to_string(),
-            });
-        }
-
-        let mut parts = write_rest.splitn(2, '\n');
-        let path = parts.next().unwrap_or("").trim();
-        if path.is_empty() {
-            return Some(ToolPlan::Answer {
-                text: "tooltest write failed: missing path".to_string(),
-            });
-        }
-        let contents = parts.next().unwrap_or("");
-        return Some(ToolPlan::Tool {
-            tool: "file_write".to_string(),
-            input: format!("{path}\n{contents}"),
-        });
-    }
-
-    if let Some(path) = rest.strip_prefix("READ ") {
-        if !allowed_tools.iter().any(|tool| tool == "file_read") {
-            return Some(ToolPlan::Answer {
-                text: "tooltest read unavailable: file_read is not allowed".to_string(),
-            });
-        }
-        let path = path.trim();
-        if path.is_empty() {
-            return Some(ToolPlan::Answer {
-                text: "tooltest read failed: missing path".to_string(),
-            });
-        }
-        return Some(ToolPlan::Tool {
-            tool: "file_read".to_string(),
-            input: path.to_string(),
-        });
-    }
-
-    Some(ToolPlan::Answer {
-        text: "tooltest supports TOOLTEST WRITE <path>\\n<contents> or TOOLTEST READ <path>"
-            .to_string(),
-    })
-}
-
 fn tool_plan_to_json(plan: &ToolPlan) -> Result<String, String> {
-    let value = match plan {
-        ToolPlan::Answer { text } => serde_json::json!({
-            "action": "answer",
-            "text": text,
-        }),
-        ToolPlan::Tool { tool, input } => serde_json::json!({
-            "action": "tool",
-            "tool": tool,
-            "input": input,
-        }),
-    };
-    Ok(value.to_string())
+    serde_json::to_string(plan).map_err(|err| err.to_string())
 }
 
 async fn run_host_turn(
@@ -3218,57 +3164,50 @@ async fn run_host_turn(
     history: Option<&[ConversationMessage]>,
 ) -> Result<String, IronclawError> {
     let memory_block = load_memory_block(state, user_id, user_text, MEMORY_PROMPT_BUDGET_CHARS)?;
-    let plan = state
-        .llm_client
-        .plan_tool_or_answer(
-            user_text,
-            allowed_tools,
-            Some(memory_block.as_str()),
-            history,
-            None,
-        )
-        .await
-        .map_err(|err| IronclawError::new(format!("tool planning failed: {err}")))?;
+    let tool_specs = tool_specs_for_agent(state, user_id, allowed_tools);
+    let mut observations = Vec::new();
 
-    match plan {
-        ToolPlan::Answer { text } => {
-            tracing::info!("tool plan action=answer");
-            Ok(text)
-        }
-        ToolPlan::Tool { tool, input } => {
-            tracing::info!("tool plan action=tool tool={tool}");
-            let tool_result = run_host_tool(
-                allowed_tools,
-                &state.host_config.security.network.allowed_domains,
+    loop {
+        let plan = state
+            .llm_client
+            .plan_tool_or_answer(
+                user_text,
+                &tool_specs,
+                Some(memory_block.as_str()),
+                history,
+                Some(&observations),
+            )
+            .await
+            .map_err(|err| IronclawError::new(format!("agent step failed: {err}")))?;
+
+        let calls = match plan {
+            ToolPlan::Answer { text } => return Ok(text),
+            ToolPlan::Tool { tool, input } => vec![PlannedToolCall { tool, input }],
+            ToolPlan::Tools { calls } => calls,
+        };
+        for PlannedToolCall { tool, input } in calls {
+            let request = common::proto::ironclaw::ToolCallRequest {
+                call_id: observations.len() as u64 + 1,
+                tool: tool.clone(),
+                input: input.clone(),
+            };
+            let (ok, output) = execute_requested_host_tool(
+                state,
                 user_id,
-                &tool,
-                &input,
+                "host-only",
+                &request,
+                allowed_tools,
+                history,
+                None,
             )
             .await;
-            let (ok, raw_output) = match tool_result {
-                Ok(output) => (true, output),
-                Err(output) => (false, output),
-            };
-            let output = truncate_tool_output(&raw_output);
-            tracing::info!(
-                "tool execution tool={} ok={} output_len={}",
+            observations.push(ToolLoopObservation {
+                iteration: observations.len() + 1,
                 tool,
+                input,
                 ok,
-                output.len()
-            );
-            state
-                .llm_client
-                .finalize_with_tool_output(
-                    user_text,
-                    &tool,
-                    &input,
-                    ok,
-                    &output,
-                    Some(memory_block.as_str()),
-                    history,
-                )
-                .await
-                .map_err(|err| IronclawError::new(format!("tool finalize failed: {err}")))
+                output: truncate_tool_output(&output),
+            });
         }
     }
 }
@@ -3602,7 +3541,7 @@ impl TelegramSession {
             .unwrap_or_else(|| resolve_owner_user_id(ChannelSource::Telegram, None));
         let session_id = telegram_agent_session_id(chat_id, &user_id);
         let transcript_path = telegram_transcript_path(users_root, &session_id);
-        let transcript = load_telegram_transcript(&transcript_path)?;
+        let transcript = load_channel_transcript(&transcript_path)?;
         Ok(Self {
             chat_id,
             user_id,
@@ -3622,7 +3561,7 @@ impl TelegramSession {
         self.user_id = agent_id.to_string();
         self.session_id = telegram_agent_session_id(self.chat_id, agent_id);
         self.transcript_path = telegram_transcript_path(users_root, &self.session_id);
-        self.transcript = load_telegram_transcript(&self.transcript_path)?;
+        self.transcript = load_channel_transcript(&self.transcript_path)?;
         self.transport = None;
         self.transport_failures = 0;
         self.runtime_banner_sent = false;
@@ -3633,7 +3572,7 @@ impl TelegramSession {
 
     fn append_user_message(&mut self, text: &str, timestamp_ms: u64) -> Result<(), IronclawError> {
         self.transcript.push("user", text, timestamp_ms);
-        save_telegram_transcript(&self.transcript_path, &self.transcript)
+        save_channel_transcript(&self.transcript_path, &self.transcript)
     }
 
     fn append_assistant_message(
@@ -3642,27 +3581,7 @@ impl TelegramSession {
         timestamp_ms: u64,
     ) -> Result<(), IronclawError> {
         self.transcript.push("assistant", text, timestamp_ms);
-        save_telegram_transcript(&self.transcript_path, &self.transcript)
-    }
-
-    fn prompt_history(&self) -> Vec<ConversationMessage> {
-        self.transcript
-            .messages
-            .iter()
-            .map(|message| ConversationMessage {
-                role: message.role.clone(),
-                text: message.text.clone(),
-            })
-            .collect::<Vec<_>>()
-    }
-
-    fn user_messages(&self) -> Vec<String> {
-        self.transcript
-            .messages
-            .iter()
-            .filter(|message| message.role == "user")
-            .map(|message| message.text.clone())
-            .collect()
+        save_channel_transcript(&self.transcript_path, &self.transcript)
     }
 
     fn transport_backoff(&self) -> std::time::Duration {
@@ -3673,31 +3592,51 @@ impl TelegramSession {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct TelegramTranscriptMessage {
-    role: String,
-    text: String,
-    timestamp_ms: u64,
+pub struct ChannelTranscriptMessage {
+    pub role: String,
+    pub text: String,
+    pub timestamp_ms: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-struct TelegramTranscript {
-    messages: Vec<TelegramTranscriptMessage>,
+pub struct ChannelTranscript {
+    pub messages: Vec<ChannelTranscriptMessage>,
 }
 
-impl TelegramTranscript {
-    fn push(&mut self, role: &str, text: &str, timestamp_ms: u64) {
-        self.messages.push(TelegramTranscriptMessage {
+impl ChannelTranscript {
+    pub fn push(&mut self, role: &str, text: &str, timestamp_ms: u64) {
+        self.messages.push(ChannelTranscriptMessage {
             role: role.to_string(),
             text: text.to_string(),
             timestamp_ms,
         });
-        let max_messages = TELEGRAM_TRANSCRIPT_MAX_TURNS.saturating_mul(2);
+        let max_messages = CHANNEL_TRANSCRIPT_MAX_TURNS.saturating_mul(2);
         if self.messages.len() > max_messages {
             let trim = self.messages.len().saturating_sub(max_messages);
             self.messages.drain(0..trim);
         }
     }
+
+    pub fn prompt_history(&self) -> Vec<ConversationMessage> {
+        self.messages
+            .iter()
+            .map(|message| ConversationMessage {
+                role: message.role.clone(),
+                text: message.text.clone(),
+            })
+            .collect()
+    }
+
+    pub fn user_messages(&self) -> Vec<String> {
+        self.messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .map(|message| message.text.clone())
+            .collect()
+    }
 }
+
+type TelegramTranscript = ChannelTranscript;
 
 async fn run_telegram_loop(
     state: AppState,
@@ -3862,7 +3801,7 @@ async fn drain_telegram_background_events(
             match envelope.payload {
                 Some(message_envelope::Payload::JobTrigger(trigger)) => {
                     let notification = handle_guest_job_trigger(
-                        transport,
+                        transport.as_mut(),
                         &session.user_id,
                         &session.session_id,
                         &mut session.msg_id,
@@ -3917,7 +3856,7 @@ async fn enforce_telegram_idle_timeouts(
                 session.session_id
             );
             send_agent_control(
-                transport,
+                transport.as_mut(),
                 &session.user_id,
                 &session.session_id,
                 session.msg_id,
@@ -4186,7 +4125,7 @@ async fn handle_telegram_text(
         session.runtime_banner_sent = true;
     }
 
-    let history = session.prompt_history();
+    let history = session.transcript.prompt_history();
     let now = now_ms().unwrap_or(0);
     session.last_user_message_ms = now;
     session.append_user_message(text, now)?;
@@ -4234,6 +4173,165 @@ async fn handle_telegram_text(
     Err(last_error)
 }
 
+#[async_trait::async_trait]
+trait ChannelSink: Sync {
+    async fn send_text(&self, text: &str) -> Result<(), IronclawError>;
+    async fn send_artifact(
+        &self,
+        artifact: &common::proto::ironclaw::Artifact,
+    ) -> Result<(), IronclawError> {
+        self.send_text(&format!(
+            "generated artifact {} (attachments are not supported on this channel yet)",
+            artifact.filename
+        ))
+        .await
+    }
+}
+
+struct TelegramChannelSink<'a> {
+    client: &'a TelegramClient,
+    chat_id: i64,
+}
+
+#[async_trait::async_trait]
+impl ChannelSink for TelegramChannelSink<'_> {
+    async fn send_text(&self, text: &str) -> Result<(), IronclawError> {
+        send_stream_to_telegram(self.client, self.chat_id, text).await
+    }
+
+    async fn send_artifact(
+        &self,
+        artifact: &common::proto::ironclaw::Artifact,
+    ) -> Result<(), IronclawError> {
+        self.client.send_artifact(self.chat_id, artifact).await
+    }
+}
+
+struct WhatsAppChannelSink<'a> {
+    client: &'a whatsapp_rust::Client,
+    sender_jid: &'a str,
+}
+
+#[async_trait::async_trait]
+impl ChannelSink for WhatsAppChannelSink<'_> {
+    async fn send_text(&self, text: &str) -> Result<(), IronclawError> {
+        whatsapp::send_whatsapp_message(self.client, self.sender_jid, text).await
+    }
+}
+
+async fn run_channel_guest_turn(
+    state: &AppState,
+    source: &str,
+    user_id: &str,
+    session_id: &str,
+    msg_id: &mut u64,
+    guest_sleeping: &mut bool,
+    transport: &mut dyn common::transport::Transport,
+    payload: message_envelope::Payload,
+    history: &[ConversationMessage],
+    sink: &dyn ChannelSink,
+) -> Result<String, IronclawError> {
+    if *guest_sleeping {
+        tracing::debug!(
+            "channel route source={} user_id={} session_id={} action=wake reason=user_message",
+            source,
+            user_id,
+            session_id
+        );
+        send_agent_control(
+            transport,
+            user_id,
+            session_id,
+            *msg_id,
+            agent_control::Command::Wake,
+            "user_message",
+        )
+        .await?;
+        *msg_id = msg_id.saturating_add(1);
+        *guest_sleeping = false;
+    }
+
+    transport
+        .send(MessageEnvelope {
+            user_id: user_id.to_string(),
+            session_id: session_id.to_string(),
+            msg_id: *msg_id,
+            timestamp_ms: now_ms().unwrap_or(0),
+            cap_token: String::new(),
+            payload: Some(payload),
+        })
+        .await
+        .map_err(|err| IronclawError::new(format!("send to guest failed: {err}")))?;
+    *msg_id = msg_id.saturating_add(1);
+
+    let allowed_tools = allowed_tools_for_agent(state, user_id);
+    let mut output = String::new();
+    loop {
+        let envelope = transport
+            .recv()
+            .await
+            .map_err(|err| IronclawError::new(format!("transport recv failed: {err}")))?
+            .ok_or_else(|| IronclawError::new("guest transport closed"))?;
+        match envelope.payload.clone() {
+            Some(message_envelope::Payload::JobTrigger(trigger)) => {
+                let notification = handle_guest_job_trigger(
+                    transport,
+                    user_id,
+                    session_id,
+                    msg_id,
+                    guest_sleeping,
+                    trigger,
+                    source,
+                )
+                .await
+                .map_err(|err| IronclawError::new(format!("job trigger handling failed: {err}")))?;
+                if !notification.trim().is_empty() {
+                    sink.send_text(notification.trim()).await?;
+                }
+            }
+            Some(message_envelope::Payload::AgentState(_)) => {}
+            Some(message_envelope::Payload::ToolCallRequest(request)) => {
+                execute_and_respond_host_tool(
+                    transport,
+                    state,
+                    user_id,
+                    session_id,
+                    &envelope,
+                    &request,
+                    &allowed_tools,
+                    Some(history),
+                    None,
+                )
+                .await?;
+            }
+            Some(message_envelope::Payload::Artifact(artifact)) => {
+                sink.send_artifact(&artifact).await?;
+                output = if artifact.caption.trim().is_empty() {
+                    format!("sent artifact {}", artifact.filename)
+                } else {
+                    artifact.caption
+                };
+                break;
+            }
+            Some(message_envelope::Payload::StreamDelta(delta)) => {
+                if !delta.delta.is_empty() {
+                    sink.send_text(&delta.delta).await?;
+                    output.push_str(&delta.delta);
+                }
+                if delta.done {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if output.is_empty() {
+        sink.send_text("done").await?;
+        output.push_str("done");
+    }
+    Ok(output)
+}
+
 async fn handle_telegram_text_once(
     state: &AppState,
     client: &TelegramClient,
@@ -4269,29 +4367,6 @@ async fn handle_telegram_text_once(
     }
 
     ensure_telegram_session_transport(state, session).await?;
-    if session.guest_sleeping {
-        tracing::debug!(
-            "channel route source=telegram user_id={} session_id={} action=wake reason=user_message",
-            session.user_id,
-            session.session_id
-        );
-        let transport = session
-            .transport
-            .as_mut()
-            .ok_or_else(|| IronclawError::new("missing telegram session transport"))?;
-        send_agent_control(
-            transport,
-            &session.user_id,
-            &session.session_id,
-            session.msg_id,
-            agent_control::Command::Wake,
-            "user_message",
-        )
-        .await?;
-        session.msg_id = session.msg_id.saturating_add(1);
-        session.guest_sleeping = false;
-    }
-
     let payload = upload.map_or_else(
         || {
             message_envelope::Payload::UserMessage(common::proto::ironclaw::UserMessage {
@@ -4300,124 +4375,27 @@ async fn handle_telegram_text_once(
         },
         |file| message_envelope::Payload::UploadedFile(file.clone()),
     );
-    let timestamp_ms = now_ms().unwrap_or(0);
-    let envelope = MessageEnvelope {
-        user_id: session.user_id.clone(),
-        session_id: session.session_id.clone(),
-        msg_id: session.msg_id,
-        timestamp_ms,
-        cap_token: String::new(),
-        payload: Some(payload),
+    let sink = TelegramChannelSink {
+        client,
+        chat_id: session.chat_id,
     };
-    session.msg_id = session.msg_id.saturating_add(1);
     let transport = session
         .transport
         .as_mut()
         .ok_or_else(|| IronclawError::new("missing telegram session transport"))?;
-    transport
-        .send(envelope)
-        .await
-        .map_err(|err| IronclawError::new(format!("send to guest failed: {err}")))?;
-
-    let host_allowed_tools = allowed_tools_for_agent(state, &session.user_id);
-
-    let mut streamed_any = false;
-    let mut output = String::new();
-    let mut pending_job_triggers = Vec::new();
-    loop {
-        let maybe = transport
-            .recv()
-            .await
-            .map_err(|err| IronclawError::new(format!("transport recv failed: {err}")))?;
-        let Some(envelope) = maybe else {
-            return Err(IronclawError::new("guest transport closed"));
-        };
-        if let Some(message_envelope::Payload::JobTrigger(trigger)) = envelope.payload.clone() {
-            pending_job_triggers.push(trigger);
-            continue;
-        }
-        if matches!(
-            envelope.payload,
-            Some(message_envelope::Payload::AgentState(_))
-        ) {
-            continue;
-        }
-        if let Some(message_envelope::Payload::ToolCallRequest(req)) = envelope.payload.clone() {
-            let (ok, output) = execute_requested_host_tool(
-                state,
-                &session.user_id,
-                &session.session_id,
-                &req,
-                &host_allowed_tools,
-                Some(history),
-                None,
-            )
-            .await;
-            let resp = MessageEnvelope {
-                user_id: envelope.user_id,
-                session_id: envelope.session_id,
-                msg_id: envelope.msg_id,
-                timestamp_ms: envelope.timestamp_ms,
-                cap_token: String::new(),
-                payload: Some(message_envelope::Payload::ToolCallResponse(
-                    common::proto::ironclaw::ToolCallResponse {
-                        call_id: req.call_id,
-                        ok,
-                        output,
-                    },
-                )),
-            };
-            transport
-                .send(resp)
-                .await
-                .map_err(|err| IronclawError::new(format!("tool response send failed: {err}")))?;
-            continue;
-        }
-        if let Some(message_envelope::Payload::Artifact(artifact)) = envelope.payload.clone() {
-            client.send_artifact(session.chat_id, &artifact).await?;
-            output = if artifact.caption.trim().is_empty() {
-                format!("sent artifact {}", artifact.filename)
-            } else {
-                artifact.caption
-            };
-            streamed_any = true;
-            break;
-        }
-        if let Some(message_envelope::Payload::StreamDelta(delta)) = envelope.payload {
-            if !delta.delta.is_empty() {
-                output.push_str(&delta.delta);
-                send_stream_to_telegram(client, session.chat_id, &delta.delta).await?;
-                streamed_any = true;
-            }
-            if delta.done {
-                break;
-            }
-        }
-    }
-
-    for trigger in pending_job_triggers {
-        let notification = handle_guest_job_trigger(
-            transport,
-            &session.user_id,
-            &session.session_id,
-            &mut session.msg_id,
-            &mut session.guest_sleeping,
-            trigger,
-            "telegram",
-        )
-        .await
-        .map_err(|err| IronclawError::new(format!("job trigger handling failed: {err}")))?;
-        if !notification.trim().is_empty() {
-            send_stream_to_telegram(client, session.chat_id, notification.trim()).await?;
-        }
-    }
-
-    if !streamed_any {
-        send_stream_to_telegram(client, session.chat_id, "done").await?;
-        output.push_str("done");
-    }
-
-    Ok(output)
+    run_channel_guest_turn(
+        state,
+        "telegram",
+        &session.user_id,
+        &session.session_id,
+        &mut session.msg_id,
+        &mut session.guest_sleeping,
+        transport.as_mut(),
+        payload,
+        history,
+        &sink,
+    )
+    .await
 }
 
 async fn send_guest_auth_challenge(
@@ -4469,31 +4447,42 @@ async fn ensure_telegram_session_transport(
     if session.transport.is_some() {
         return Ok(());
     }
+    session.transport = Some(
+        create_channel_session_transport(state, "telegram", &session.user_id, &session.session_id)
+            .await?,
+    );
+    session.guest_sleeping = false;
+    Ok(())
+}
 
+async fn create_channel_session_transport(
+    state: &AppState,
+    source: &str,
+    user_id: &str,
+    session_id: &str,
+) -> Result<Box<dyn common::transport::Transport>, IronclawError> {
     if let Some(message) =
         telegram_firecracker_requirement_error(state.execution_mode, state.local_guest)
     {
         return Err(IronclawError::new(message));
     }
-
-    let (vm_instance, guest_transport) = start_vm_pair(state, &session.user_id).await?;
+    let (vm_instance, guest_transport) = start_vm_pair(state, user_id).await?;
     tracing::debug!(
-        "channel route source=telegram user_id={} session_id={} event=transport_create",
-        session.user_id,
-        session.session_id
+        "channel route source={} user_id={} session_id={} event=transport_create",
+        source,
+        user_id,
+        session_id
     );
-    let guest_allowed_tools = allowed_tools_for_agent(state, &session.user_id);
     let cap_token = {
         use rand::Rng;
         let mut bytes = [0u8; 32];
         rand::rng().fill_bytes(&mut bytes);
         hex::encode(bytes)
     };
-
     let mut transport = vm_instance.transport;
     if state.local_guest {
         if let Some(guest_transport) = guest_transport {
-            let guest_user_id = session.user_id.clone();
+            let guest_user_id = user_id.to_string();
             let users_root = state.host_config.storage.users_root.clone();
             let guest_config_path = (*state.guest_config_path).clone();
             tokio::spawn(async move {
@@ -4510,19 +4499,18 @@ async fn ensure_telegram_session_transport(
             });
         }
     }
+    let allowed_tools = allowed_tools_for_agent(state, user_id);
     send_guest_auth_challenge(
         &mut transport,
-        &session.user_id,
-        &session.session_id,
+        user_id,
+        session_id,
         &cap_token,
-        &guest_allowed_tools,
+        &allowed_tools,
         state.execution_mode,
-        agent_manifest_toml_for(state, &session.user_id),
+        agent_manifest_toml_for(state, user_id),
     )
     .await?;
-    session.transport = Some(Box::new(AuthenticatedTransport::new(transport, cap_token)));
-    session.guest_sleeping = false;
-    Ok(())
+    Ok(Box::new(AuthenticatedTransport::new(transport, cap_token)))
 }
 
 fn is_transport_failure(err: &IronclawError) -> bool {
@@ -4580,24 +4568,11 @@ fn allowed_tools_for_runtime(
     guest_allow_bash: bool,
     guest_allow_browser: bool,
 ) -> Vec<String> {
-    let mut tools = vec![
-        "file_read".to_string(),
-        "file_write".to_string(),
-        "schedule_job".to_string(),
-        "list_jobs".to_string(),
-        "weather".to_string(),
-        "publish_artifact".to_string(),
-        "code_exec".to_string(),
-        "tool_install".to_string(),
-        "tool_call".to_string(),
-    ];
-    if bash_allowed(local_guest, guest_allow_bash) {
-        tools.push("bash".to_string());
-    }
-    if guest_allow_browser {
-        tools.push("browser".to_string());
-    }
-    tools
+    tools::builtin_tool_names(
+        true,
+        bash_allowed(local_guest, guest_allow_bash),
+        guest_allow_browser,
+    )
 }
 
 fn allowed_tools_for_agent(state: &AppState, agent_id: &str) -> Vec<String> {
@@ -4630,6 +4605,35 @@ fn allowed_tools_for_agent(state: &AppState, agent_id: &str) -> Vec<String> {
     tools.sort();
     tools.dedup();
     tools
+}
+
+fn tool_specs_for_agent(
+    state: &AppState,
+    agent_id: &str,
+    allowed_tools: &[String],
+) -> Vec<tools::ToolSpec> {
+    let manifest = state
+        .farm_registry
+        .get(agent_id)
+        .map(|record| &record.manifest);
+    tool_specs(allowed_tools, manifest)
+}
+
+fn tool_specs(
+    allowed_tools: &[String],
+    manifest: Option<&farm::AgentManifest>,
+) -> Vec<tools::ToolSpec> {
+    allowed_tools
+        .iter()
+        .map(|name| {
+            manifest
+                .and_then(|manifest| manifest.wasm_tools.iter().find(|tool| tool.id == *name))
+                .map(|tool| {
+                    tools::ToolSpec::new(&tool.id, &tool.description, tool.input_schema.clone())
+                })
+                .unwrap_or_else(|| tools::tool_spec(name))
+        })
+        .collect()
 }
 
 fn agent_manifest_toml_for(state: &AppState, agent_id: &str) -> String {
@@ -4992,29 +4996,29 @@ fn telegram_agent_session_id(chat_id: i64, agent_id: &str) -> String {
     format!("telegram-{chat_id}-{agent_id}")
 }
 
-fn load_telegram_transcript(path: &StdPath) -> Result<TelegramTranscript, IronclawError> {
+pub(crate) fn load_channel_transcript(path: &StdPath) -> Result<ChannelTranscript, IronclawError> {
     if !path.exists() {
-        return Ok(TelegramTranscript::default());
+        return Ok(ChannelTranscript::default());
     }
     let raw = std::fs::read_to_string(path)
-        .map_err(|err| IronclawError::new(format!("telegram transcript read failed: {err}")))?;
-    let transcript: TelegramTranscript = serde_json::from_str(&raw)
-        .map_err(|err| IronclawError::new(format!("telegram transcript decode failed: {err}")))?;
+        .map_err(|err| IronclawError::new(format!("channel transcript read failed: {err}")))?;
+    let transcript: ChannelTranscript = serde_json::from_str(&raw)
+        .map_err(|err| IronclawError::new(format!("channel transcript decode failed: {err}")))?;
     Ok(transcript)
 }
 
-fn save_telegram_transcript(
+pub(crate) fn save_channel_transcript(
     path: &StdPath,
-    transcript: &TelegramTranscript,
+    transcript: &ChannelTranscript,
 ) -> Result<(), IronclawError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
-            .map_err(|err| IronclawError::new(format!("telegram transcript dir failed: {err}")))?;
+            .map_err(|err| IronclawError::new(format!("channel transcript dir failed: {err}")))?;
     }
     let data = serde_json::to_string_pretty(transcript)
-        .map_err(|err| IronclawError::new(format!("telegram transcript encode failed: {err}")))?;
+        .map_err(|err| IronclawError::new(format!("channel transcript encode failed: {err}")))?;
     std::fs::write(path, format!("{data}\n"))
-        .map_err(|err| IronclawError::new(format!("telegram transcript write failed: {err}")))
+        .map_err(|err| IronclawError::new(format!("channel transcript write failed: {err}")))
 }
 
 fn load_telegram_offset(path: &StdPath) -> Result<i64, IronclawError> {
@@ -5075,11 +5079,8 @@ async fn run_whatsapp_loop(
                     break;
                 };
 
-                if !whatsapp::is_allowed(&config, &incoming.sender_jid) {
-                    tracing::warn!("whatsapp message denied from {}", incoming.sender_jid);
-                    continue;
-                }
-
+                // Sender filtering (self chat / allowlist) happens in
+                // whatsapp::admit_message before messages reach this loop.
                 if !sessions.contains_key(&incoming.sender_jid) {
                     let users_root = StdPath::new(&state.host_config.storage.users_root);
                     match whatsapp::WhatsAppSession::load(
@@ -5183,7 +5184,7 @@ async fn enforce_whatsapp_idle_timeouts(
                 session.session_id
             );
             send_agent_control(
-                transport,
+                transport.as_mut(),
                 &session.user_id,
                 &session.session_id,
                 session.msg_id,
@@ -5204,7 +5205,7 @@ async fn handle_whatsapp_text(
     session: &mut whatsapp::WhatsAppSession,
     text: &str,
 ) -> Result<(), IronclawError> {
-    let history = session.prompt_history();
+    let history = session.transcript.prompt_history();
     let now = now_ms()?;
     session.last_user_message_ms = now;
     session.append_user_message(text, now)?;
@@ -5283,130 +5284,30 @@ async fn handle_whatsapp_text_once(
     }
 
     ensure_whatsapp_session_transport(state, session).await?;
-    if session.guest_sleeping {
-        tracing::debug!(
-            "channel route source=whatsapp user_id={} session_id={} action=wake reason=user_message",
-            session.user_id,
-            session.session_id
-        );
-        let transport = session
-            .transport
-            .as_mut()
-            .ok_or_else(|| IronclawError::new("missing whatsapp session transport"))?;
-        send_agent_control(
-            transport,
-            &session.user_id,
-            &session.session_id,
-            session.msg_id,
-            agent_control::Command::Wake,
-            "user_message",
-        )
-        .await?;
-        session.msg_id = session.msg_id.saturating_add(1);
-        session.guest_sleeping = false;
-    }
-
     let payload = message_envelope::Payload::UserMessage(common::proto::ironclaw::UserMessage {
         text: text.to_string(),
     });
-    let timestamp_ms = now_ms().unwrap_or(0);
-    let envelope = MessageEnvelope {
-        user_id: session.user_id.clone(),
-        session_id: session.session_id.clone(),
-        msg_id: session.msg_id,
-        timestamp_ms,
-        cap_token: String::new(),
-        payload: Some(payload),
+    let sink = WhatsAppChannelSink {
+        client,
+        sender_jid: &session.sender_jid,
     };
-    session.msg_id = session.msg_id.saturating_add(1);
     let transport = session
         .transport
         .as_mut()
         .ok_or_else(|| IronclawError::new("missing whatsapp session transport"))?;
-    transport
-        .send(envelope)
-        .await
-        .map_err(|err| IronclawError::new(format!("send to guest failed: {err}")))?;
-
-    let mut streamed_any = false;
-    let mut output = String::new();
-    loop {
-        let maybe = transport
-            .recv()
-            .await
-            .map_err(|err| IronclawError::new(format!("transport recv failed: {err}")))?;
-        let Some(envelope) = maybe else {
-            return Err(IronclawError::new("guest transport closed"));
-        };
-        if let Some(message_envelope::Payload::JobTrigger(trigger)) = envelope.payload.clone() {
-            handle_guest_job_trigger(
-                transport,
-                &session.user_id,
-                &session.session_id,
-                &mut session.msg_id,
-                &mut session.guest_sleeping,
-                trigger,
-                "whatsapp",
-            )
-            .await
-            .map_err(|err| IronclawError::new(format!("job trigger handling failed: {err}")))?;
-            continue;
-        }
-        if matches!(
-            envelope.payload,
-            Some(message_envelope::Payload::AgentState(_))
-        ) {
-            continue;
-        }
-        if let Some(message_envelope::Payload::ToolCallRequest(req)) = envelope.payload.clone() {
-            let (ok, output) = execute_requested_host_tool(
-                state,
-                &session.user_id,
-                &session.session_id,
-                &req,
-                &host_allowed_tools,
-                Some(history),
-                None,
-            )
-            .await;
-            let resp = MessageEnvelope {
-                user_id: envelope.user_id,
-                session_id: envelope.session_id,
-                msg_id: envelope.msg_id,
-                timestamp_ms: envelope.timestamp_ms,
-                cap_token: String::new(),
-                payload: Some(message_envelope::Payload::ToolCallResponse(
-                    common::proto::ironclaw::ToolCallResponse {
-                        call_id: req.call_id,
-                        ok,
-                        output,
-                    },
-                )),
-            };
-            transport
-                .send(resp)
-                .await
-                .map_err(|err| IronclawError::new(format!("tool response send failed: {err}")))?;
-            continue;
-        }
-        if let Some(message_envelope::Payload::StreamDelta(delta)) = envelope.payload {
-            if !delta.delta.is_empty() {
-                output.push_str(&delta.delta);
-                whatsapp::send_whatsapp_message(client, &session.sender_jid, &delta.delta).await?;
-                streamed_any = true;
-            }
-            if delta.done {
-                break;
-            }
-        }
-    }
-
-    if !streamed_any {
-        whatsapp::send_whatsapp_message(client, &session.sender_jid, "done").await?;
-        output.push_str("done");
-    }
-
-    Ok(output)
+    run_channel_guest_turn(
+        state,
+        "whatsapp",
+        &session.user_id,
+        &session.session_id,
+        &mut session.msg_id,
+        &mut session.guest_sleeping,
+        transport.as_mut(),
+        payload,
+        history,
+        &sink,
+    )
+    .await
 }
 
 async fn ensure_whatsapp_session_transport(
@@ -5416,56 +5317,10 @@ async fn ensure_whatsapp_session_transport(
     if session.transport.is_some() {
         return Ok(());
     }
-    if let Some(message) =
-        telegram_firecracker_requirement_error(state.execution_mode, state.local_guest)
-    {
-        return Err(IronclawError::new(message));
-    }
-    let (vm_instance, guest_transport) = start_vm_pair(state, &session.user_id).await?;
-    tracing::debug!(
-        "channel route source=whatsapp user_id={} session_id={} event=transport_create",
-        session.user_id,
-        session.session_id
+    session.transport = Some(
+        create_channel_session_transport(state, "whatsapp", &session.user_id, &session.session_id)
+            .await?,
     );
-    let guest_allowed_tools = allowed_tools_for_agent(state, &session.user_id);
-    let cap_token = {
-        use rand::Rng;
-        let mut bytes = [0u8; 32];
-        rand::rng().fill_bytes(&mut bytes);
-        hex::encode(bytes)
-    };
-
-    let mut transport = vm_instance.transport;
-    if state.local_guest {
-        if let Some(guest_transport) = guest_transport {
-            let guest_user_id = session.user_id.clone();
-            let users_root = state.host_config.storage.users_root.clone();
-            let guest_config_path = (*state.guest_config_path).clone();
-            tokio::spawn(async move {
-                let brain_root = users_root.join(&guest_user_id).join("guest");
-                if let Err(err) = std::fs::create_dir_all(&brain_root) {
-                    tracing::warn!("create brain root failed: {err}");
-                }
-                std::env::set_var("IRONCLAW_BRAIN_ROOT", &brain_root);
-                if let Err(err) =
-                    irowclaw::runtime::run_with_transport(guest_transport, guest_config_path).await
-                {
-                    tracing::error!("guest runtime failed: {err}");
-                }
-            });
-        }
-    }
-    send_guest_auth_challenge(
-        &mut transport,
-        &session.user_id,
-        &session.session_id,
-        &cap_token,
-        &guest_allowed_tools,
-        state.execution_mode,
-        agent_manifest_toml_for(state, &session.user_id),
-    )
-    .await?;
-    session.transport = Some(Box::new(AuthenticatedTransport::new(transport, cap_token)));
     session.guest_sleeping = false;
     Ok(())
 }
@@ -5475,7 +5330,7 @@ fn summarize_whatsapp_session_memory(
     session: &whatsapp::WhatsAppSession,
 ) -> Result<(), IronclawError> {
     let conn = open_memory_db(state, &session.user_id)?;
-    let user_messages = session.user_messages();
+    let user_messages = session.transcript.user_messages();
     let _ = maybe_summarize_session(
         &conn,
         &session.user_id,
@@ -5492,16 +5347,15 @@ mod tests {
     use super::{
         agent_organization_context, allowed_tools_for_runtime, brain_ext4_path,
         decode_host_plan_request, decode_websocket_upload, deterministic_a2a_plan,
-        deterministic_await_a2a_plan, deterministic_guest_tools_plan,
-        finalize_requested_host_tool_response, handle_guest_job_trigger, load_telegram_offset,
-        load_telegram_transcript, parse_telegram_team_command, render_telegram_html,
-        resolve_owner_user_id, save_telegram_offset, save_telegram_transcript,
-        should_enter_idle_sleep, split_telegram_chunks, telegram_agent_session_id,
-        telegram_firecracker_requirement_error, telegram_transcript_path, validate_inbound_upload,
-        ws_text_to_guest_payload, ChannelSource, RuntimeExecutionMode, TelegramApiResponse,
-        TelegramSendMessageRequest, TelegramTeamCommand, TelegramTranscript,
-        TelegramTranscriptMessage, TelegramUpdate, ToolPlan, MAX_INBOUND_FILE_BYTES,
-        TELEGRAM_TRANSCRIPT_MAX_TURNS,
+        deterministic_await_a2a_plan, finalize_requested_host_tool_response,
+        handle_guest_job_trigger, load_channel_transcript, load_telegram_offset,
+        parse_telegram_team_command, render_telegram_html, resolve_owner_user_id,
+        save_channel_transcript, save_telegram_offset, should_enter_idle_sleep,
+        split_telegram_chunks, telegram_agent_session_id, telegram_firecracker_requirement_error,
+        telegram_transcript_path, tool_specs, validate_inbound_upload, ws_text_to_guest_payload,
+        ChannelSource, ChannelTranscriptMessage, RuntimeExecutionMode, TelegramApiResponse,
+        TelegramSendMessageRequest, TelegramTeamCommand, TelegramTranscript, TelegramUpdate,
+        ToolLoopObservation, ToolPlan, CHANNEL_TRANSCRIPT_MAX_TURNS, MAX_INBOUND_FILE_BYTES,
     };
     use common::proto::ironclaw::{message_envelope, MessageEnvelope, UploadedFile};
     use common::transport::{LocalTransport, Transport};
@@ -5519,31 +5373,6 @@ mod tests {
         let (_, shell_output) =
             finalize_requested_host_tool_response("shell", Ok("x".repeat(12_000)));
         assert!(shell_output.chars().count() < 12_000);
-    }
-
-    #[test]
-    fn tooltest_write_plans_file_write() {
-        let allowed_tools = vec!["file_read".to_string(), "file_write".to_string()];
-        let plan = deterministic_guest_tools_plan(
-            "TOOLTEST WRITE notes/tool.txt\nhello-tool",
-            &allowed_tools,
-        );
-        assert!(matches!(
-            plan,
-            Some(ToolPlan::Tool { tool, input })
-            if tool == "file_write" && input == "notes/tool.txt\nhello-tool"
-        ));
-    }
-
-    #[test]
-    fn tooltest_read_plans_file_read() {
-        let allowed_tools = vec!["file_read".to_string(), "file_write".to_string()];
-        let plan = deterministic_guest_tools_plan("TOOLTEST READ notes/tool.txt", &allowed_tools);
-        assert!(matches!(
-            plan,
-            Some(ToolPlan::Tool { tool, input })
-            if tool == "file_read" && input == "notes/tool.txt"
-        ));
     }
 
     #[test]
@@ -5575,13 +5404,6 @@ mod tests {
             telegram_agent_session_id(42, "backend-engineer"),
             telegram_agent_session_id(42, "frontend-engineer")
         );
-    }
-
-    #[test]
-    fn non_tooltest_input_uses_llm_path() {
-        let allowed_tools = vec!["file_read".to_string(), "file_write".to_string()];
-        let plan = deterministic_guest_tools_plan("read notes/tool.txt", &allowed_tools);
-        assert!(plan.is_none());
     }
 
     #[test]
@@ -5682,7 +5504,7 @@ __________
             transcript.push("user", &format!("u{idx}"), idx);
             transcript.push("assistant", &format!("a{idx}"), idx);
         }
-        let max_messages = TELEGRAM_TRANSCRIPT_MAX_TURNS * 2;
+        let max_messages = CHANNEL_TRANSCRIPT_MAX_TURNS * 2;
         assert_eq!(transcript.messages.len(), max_messages);
         assert_eq!(
             transcript.messages.first().map(|m| m.text.clone()),
@@ -5700,15 +5522,15 @@ __________
         let _ = std::fs::remove_dir_all(&root);
         let path = telegram_transcript_path(&root, "telegram-7");
         let transcript = TelegramTranscript {
-            messages: vec![TelegramTranscriptMessage {
+            messages: vec![ChannelTranscriptMessage {
                 role: "user".to_string(),
                 text: "hello".to_string(),
                 timestamp_ms: 1,
             }],
         };
-        let save = save_telegram_transcript(&path, &transcript);
+        let save = save_channel_transcript(&path, &transcript);
         assert!(save.is_ok());
-        let loaded = load_telegram_transcript(&path);
+        let loaded = load_channel_transcript(&path);
         assert!(loaded.is_ok());
         assert_eq!(loaded.unwrap_or_default().messages.len(), 1);
         let _ = std::fs::remove_dir_all(&root);
@@ -5959,7 +5781,7 @@ __________
         let mut msg_id = 2u64;
         let mut guest_sleeping = true;
         let notification = handle_guest_job_trigger(
-            &mut host_box,
+            host_box.as_mut(),
             "owner",
             "session",
             &mut msg_id,
@@ -6038,6 +5860,26 @@ __________
     }
 
     #[test]
+    fn agent_context_exposes_skills_and_mcp_routes() {
+        let agents_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agents");
+        let registry = farm::FarmRegistry::load_dir(&agents_dir).unwrap();
+        let context = agent_organization_context(&registry, "cfo");
+        assert!(context.contains("`prepare_forecast`"));
+        assert!(context.contains("Authorized MCP routes"));
+        assert!(context.contains("server=`finance`, tool=`ledger.query`"));
+        assert!(context.contains("server=`finance`, tool=`forecast.run`"));
+
+        let backend = agent_organization_context(&registry, "backend-engineer");
+        assert!(backend.contains("`cluster_logs`: Normalize and cluster related log records."));
+        assert!(backend.contains("Input schema:"));
+
+        let manifest = &registry.get("backend-engineer").unwrap().manifest;
+        let specs = tool_specs(&["cluster_logs".to_string()], Some(manifest));
+        assert_eq!(specs[0].description, manifest.wasm_tools[0].description);
+        assert_eq!(specs[0].parameters, manifest.wasm_tools[0].input_schema);
+    }
+
+    #[test]
     fn natural_teammate_request_delegates_and_then_awaits() {
         let agents_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../demos/engineering-team/agents");
@@ -6074,7 +5916,7 @@ __________
             created_at_ms: 1,
             updated_at_ms: 1,
         };
-        let observations = vec![crate::llm_client::ToolLoopObservation {
+        let observations = vec![ToolLoopObservation {
             iteration: 1,
             tool: "delegate_task".to_string(),
             input: "{}".to_string(),

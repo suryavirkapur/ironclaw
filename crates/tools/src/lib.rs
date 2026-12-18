@@ -1,12 +1,12 @@
 mod browser;
-mod traits;
+mod catalog;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 pub use browser::{BraveSearchCredentials, BrowserTool, BrowserToolConfig};
-pub use traits::{Tool as ToolAsync, ToolResult as ToolResultAsync, ToolSpec as ToolSpecAsync};
+pub use catalog::{builtin_tool_names, tool_spec, ToolSpec};
 
 const BROWSER_MAX_OUTPUT_CHARS: usize = 50_000;
 const DEFAULT_BROWSER_SESSION: &str = "ironclaw";
@@ -938,24 +938,11 @@ pub struct ToolInstallInput {
 
 pub struct ToolInstallTool {
     tools_dir: PathBuf,
-    workspace_root: PathBuf,
-    timeout_secs: u32,
-    allowed_domains: Vec<String>,
 }
 
 impl ToolInstallTool {
-    pub fn new(
-        tools_dir: PathBuf,
-        workspace_root: PathBuf,
-        timeout_secs: u32,
-        allowed_domains: Vec<String>,
-    ) -> Self {
-        Self {
-            tools_dir,
-            workspace_root,
-            timeout_secs,
-            allowed_domains,
-        }
+    pub fn new(tools_dir: PathBuf) -> Self {
+        Self { tools_dir }
     }
 }
 
@@ -1073,34 +1060,6 @@ impl Tool for ToolCallTool {
         });
 
         exec_tool.run(&input_json.to_string())
-    }
-}
-
-impl ToolRegistry {
-    pub fn load_installed_tools(&mut self, tools_dir: &Path) {
-        let Ok(entries) = std::fs::read_dir(tools_dir) else {
-            return;
-        };
-
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("meta.json") {
-                if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
-                    let meta_path = tools_dir.join(format!("{}.meta.json", name));
-                    if let Ok(meta_json) = std::fs::read_to_string(&meta_path) {
-                        if let Ok(meta) = serde_json::from_str::<ToolMeta>(&meta_json) {
-                            let tools_dir = tools_dir.to_path_buf();
-                            let workspace_root = tools_dir.join("../workspace");
-                            self.register(
-                                name,
-                                Box::new(ToolCallTool::new(tools_dir, workspace_root, 30, vec![])),
-                            );
-                            tracing::info!("loaded installed tool: {} ({})", name, meta.language);
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 

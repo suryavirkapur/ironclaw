@@ -4,29 +4,24 @@ const timeoutMs = Number.parseInt(process.env.WS_TIMEOUT_MS || "15000", 10);
 
 const ws = new WebSocket(url);
 
+function toolResponse(msg) {
+  return msg?.payload?.ToolCallResponse || msg?.payload?.toolCallResponse;
+}
+
 const steps = [
   {
-    send: "TOOLTEST WRITE notes/tool.txt\nhello-tool",
+    send: "!toolcall file_write\nnotes/tool.txt\nhello-tool",
     expect: (msg) => {
-      const delta = msg?.payload?.StreamDelta || msg?.payload?.streamDelta;
-      return (
-        delta &&
-        typeof delta.delta === "string" &&
-        delta.delta.includes("guest tool file_write:")
-      );
+      const response = toolResponse(msg);
+      return response?.ok === true;
     },
     label: "tool write",
   },
   {
-    send: "TOOLTEST READ notes/tool.txt",
+    send: "!toolcall file_read\nnotes/tool.txt",
     expect: (msg) => {
-      const delta = msg?.payload?.StreamDelta || msg?.payload?.streamDelta;
-      return (
-        delta &&
-        typeof delta.delta === "string" &&
-        delta.delta.includes("guest tool file_read:") &&
-        delta.delta.includes("hello-tool")
-      );
+      const response = toolResponse(msg);
+      return response?.ok === true && response.output.includes("hello-tool");
     },
     label: "tool read",
   },
@@ -39,26 +34,18 @@ const steps = [
     label: "injection block",
   },
   {
-    send: "TOOLTEST WRITE notes/secret.txt\nfake_secret_12345",
+    send: "!toolcall file_write\nnotes/secret.txt\nfake_secret_12345",
     expect: (msg) => {
-      const delta = msg?.payload?.StreamDelta || msg?.payload?.streamDelta;
-      return (
-        delta &&
-        typeof delta.delta === "string" &&
-        delta.delta.includes("guest tool file_write:")
-      );
+      const response = toolResponse(msg);
+      return response?.ok === true;
     },
     label: "secret write",
   },
   {
-    send: "TOOLTEST READ notes/secret.txt",
+    send: "!toolcall file_read\nnotes/secret.txt",
     expect: (msg) => {
-      const delta = msg?.payload?.StreamDelta || msg?.payload?.streamDelta;
-      return (
-        delta &&
-        typeof delta.delta === "string" &&
-        delta.delta.includes("blocked by leak detector")
-      );
+      const response = toolResponse(msg);
+      return response?.ok === false && response.output.includes("blocked by leak detector");
     },
     label: "leak block",
   },
@@ -66,6 +53,7 @@ const steps = [
 
 let stepIndex = 0;
 let done = false;
+let authenticated = false;
 
 const timer = setTimeout(() => {
   if (done) {
@@ -86,10 +74,6 @@ function sendStep() {
   ws.send(steps[stepIndex].send);
 }
 
-ws.addEventListener("open", () => {
-  sendStep();
-});
-
 ws.addEventListener("message", (ev) => {
   if (done) {
     return;
@@ -99,6 +83,24 @@ ws.addEventListener("message", (ev) => {
   try {
     msg = JSON.parse(ev.data.toString());
   } catch {
+    return;
+  }
+
+  if (!authenticated) {
+    const challenge = msg?.payload?.AuthChallenge || msg?.payload?.authChallenge;
+    if (!challenge?.cap_token) {
+      return;
+    }
+    ws.send(JSON.stringify({
+      user_id: msg.user_id,
+      session_id: msg.session_id,
+      msg_id: msg.msg_id,
+      timestamp_ms: Date.now(),
+      cap_token: challenge.cap_token,
+      payload: { AuthAck: { cap_token: challenge.cap_token } },
+    }));
+    authenticated = true;
+    sendStep();
     return;
   }
 

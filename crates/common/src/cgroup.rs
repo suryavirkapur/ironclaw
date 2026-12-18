@@ -11,14 +11,12 @@ pub enum CgroupError {
 }
 
 pub struct CgroupManager {
-    user_id: String,
     cgroup_path: PathBuf,
 }
 
 impl CgroupManager {
     pub fn new(user_id: &str) -> Self {
         Self {
-            user_id: user_id.to_string(),
             cgroup_path: PathBuf::from("/sys/fs/cgroup")
                 .join("ironclaw")
                 .join(user_id),

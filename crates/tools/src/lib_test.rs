@@ -192,7 +192,7 @@ fn tool_install_saves_tool() {
     let tools_dir = root.join("tools");
     std::fs::create_dir_all(&tools_dir).unwrap();
 
-    let install = ToolInstallTool::new(tools_dir.clone(), root.clone(), 30, vec![]);
+    let install = ToolInstallTool::new(tools_dir.clone());
 
     let input = serde_json::json!({
         "name": "my_analyzer",
@@ -219,7 +219,7 @@ fn tool_install_validates_name() {
     let tools_dir = root.join("tools");
     std::fs::create_dir_all(&tools_dir).unwrap();
 
-    let install = ToolInstallTool::new(tools_dir.clone(), root.clone(), 30, vec![]);
+    let install = ToolInstallTool::new(tools_dir.clone());
 
     let input = serde_json::json!({
         "name": "invalid name!",
@@ -241,7 +241,7 @@ fn tool_call_runs_installed_tool() {
     std::fs::create_dir_all(&tools_dir).unwrap();
     std::fs::create_dir_all(&workspace).unwrap();
 
-    let install = ToolInstallTool::new(tools_dir.clone(), workspace.clone(), 30, vec![]);
+    let install = ToolInstallTool::new(tools_dir.clone());
 
     let install_input = serde_json::json!({
         "name": "analyzer",

@@ -11,10 +11,6 @@ impl AuthenticatedTransport {
         Self { inner, cap_token }
     }
 
-    pub fn cap_token(&self) -> &str {
-        &self.cap_token
-    }
-
     fn validate_inbound(&self, msg: &MessageEnvelope) -> Result<(), TransportError> {
         match msg.payload {
             Some(message_envelope::Payload::AuthAck(ref ack)) => {
