@@ -33,6 +33,7 @@ tokio = { version = "*", features = [
 toml = "*"
 tracing = "*"
 tracing-subscriber = "*"
+url = "=2.5.8"
 rand = "*"
 hex = "*"
 sha2 = "*"

@@ -21,8 +21,8 @@ use tokio::sync::mpsc;
 
 use crate::channel::{Channel, IncomingMessage, ReplyReference};
 use crate::{
-    now_ms, resolve_owner_user_id, validate_inbound_upload_within, whatsapp, AppState,
-    ChannelSource, IronclawError, MAX_INBOUND_FILE_BYTES,
+    now_ms, validate_inbound_upload_within, whatsapp, AppState, IronclawError,
+    MAX_INBOUND_FILE_BYTES,
 };
 
 const CLOUD_QUEUE_CAPACITY: usize = 256;
@@ -578,13 +578,10 @@ impl Channel for WhatsAppCloudChannel {
         "whatsapp-cloud.transcript.json"
     }
 
-    fn initial_user_id(&self, state: &AppState) -> String {
-        state
-            .host_config
-            .farm
-            .entry_agent
-            .clone()
-            .unwrap_or_else(|| resolve_owner_user_id(ChannelSource::WhatsApp, None))
+    fn initial_user_id(&self, state: &AppState, conversation_id: &str) -> String {
+        // A business number has no "message yourself" chat: every sender is a
+        // contact, so personal MCP grants are never shared over the Cloud API.
+        crate::whatsapp_channel_agent(&state.host_config, conversation_id, false)
     }
 
     fn session_id(&self, conversation_id: &str, user_id: &str) -> String {

@@ -27,6 +27,10 @@ pub struct HostConfig {
     pub security: HostSecurityConfig,
     #[serde(default)]
     pub farm: HostFarmConfig,
+    #[serde(default)]
+    pub assistant: HostAssistantConfig,
+    #[serde(default)]
+    pub credentials: HostCredentialsConfig,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -382,6 +386,7 @@ impl HostConfig {
             self.daemon.log_file = Some(resolve_against_root(path, root));
         }
         self.farm.manifests_dir = resolve_against_root(&self.farm.manifests_dir, root);
+        self.credentials.store = resolve_against_root(&self.credentials.store, root);
         let session_dir = PathBuf::from(&self.whatsapp.session_dir);
         self.whatsapp.session_dir = resolve_against_root(&session_dir, root)
             .to_string_lossy()
@@ -425,6 +430,8 @@ impl HostConfig {
             gateway: HostGatewayConfig::default(),
             security: HostSecurityConfig::default(),
             farm: HostFarmConfig::default(),
+            assistant: HostAssistantConfig::default(),
+            credentials: HostCredentialsConfig::default(),
         }
     }
 }
@@ -460,6 +467,202 @@ impl Default for HostFarmConfig {
             public_base_url: None,
             entry_agent: None,
             mcp_credential_env: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// Personal-assistant configuration owned by the host operator.
+///
+/// Grants here apply only to the configured channel assistant identity. They
+/// intentionally live in the host config, not in an agent manifest, because
+/// they also select host-held credentials and side-effect policy.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct HostAssistantConfig {
+    /// Agent identity used on owner channels. When omitted, `farm.entry_agent`
+    /// is used if present, otherwise the historic `owner` identity is used.
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// MCP servers available to the personal assistant. TOML uses
+    /// `[[assistant.mcp]]` entries.
+    #[serde(default)]
+    pub mcp: Vec<HostMcpGrant>,
+}
+
+/// Host-controlled MCP access for the personal assistant.
+///
+/// `tools` is the exhaustive allowlist. Every allowlisted tool must also be
+/// classified exactly once: `read_only` tools execute directly, while `confirm`
+/// tools are parked for explicit user approval. A tool may not appear in both
+/// lists. This fail-closed classification prevents an unreviewed write tool
+/// from becoming direct merely because it was omitted from `confirm`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HostMcpGrant {
+    pub id: String,
+    pub server: String,
+    #[serde(default = "default_host_mcp_protocol_version")]
+    pub protocol_version: String,
+    /// Logical credential resolved by the host credential broker or the static
+    /// environment mapping. Never put a token in the config file.
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub resources: Vec<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub data_classes: Vec<String>,
+    /// Side-effecting tools that execute only after a user-ingressed
+    /// `YES <code>` confirmation.
+    #[serde(default)]
+    pub confirm: Vec<String>,
+    /// Read-only tools that may execute directly. Every entry in `tools` must
+    /// appear either here or in `confirm`.
+    #[serde(default, alias = "readonly")]
+    pub read_only: Vec<String>,
+}
+
+fn default_host_mcp_protocol_version() -> String {
+    "2025-06-18".to_string()
+}
+
+fn is_secure_mcp_server_url(server: &str) -> bool {
+    let Ok(url) = url::Url::parse(server) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match url.scheme() {
+        "https" => true,
+        "http" => match url.host() {
+            Some(url::Host::Ipv4(address)) => address.is_loopback(),
+            Some(url::Host::Ipv6(address)) => address.is_loopback(),
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+impl HostMcpGrant {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.id.trim().is_empty() {
+            return Err("assistant MCP grant id must be non-empty".to_string());
+        }
+        if self.server.trim().is_empty() {
+            return Err(format!(
+                "assistant MCP grant {} server must be non-empty",
+                self.id
+            ));
+        }
+        if !is_secure_mcp_server_url(&self.server) {
+            return Err(format!(
+                "assistant MCP grant {} server must use HTTPS (HTTP is allowed only for loopback)",
+                self.id
+            ));
+        }
+        if self.protocol_version.trim().is_empty() {
+            return Err(format!(
+                "assistant MCP grant {} protocol_version must be non-empty",
+                self.id
+            ));
+        }
+        if self
+            .credential
+            .as_deref()
+            .is_some_and(|credential| credential.trim().is_empty())
+        {
+            return Err(format!(
+                "assistant MCP grant {} credential must be non-empty when present",
+                self.id
+            ));
+        }
+        if self.tools.is_empty() {
+            return Err(format!(
+                "assistant MCP grant {} must allowlist at least one tool",
+                self.id
+            ));
+        }
+        validate_unique(&self.id, "tools", &self.tools)?;
+        validate_unique(&self.id, "confirm", &self.confirm)?;
+        validate_unique(&self.id, "read_only", &self.read_only)?;
+        for tool in &self.confirm {
+            if tool.trim().is_empty() || !self.tools.iter().any(|allowed| allowed == tool) {
+                return Err(format!(
+                    "assistant MCP grant {} confirm tool {} is not in its tools allowlist",
+                    self.id, tool
+                ));
+            }
+            if self.read_only.iter().any(|read_only| read_only == tool) {
+                return Err(format!(
+                    "assistant MCP grant {} tool {} cannot be both confirm and read_only",
+                    self.id, tool
+                ));
+            }
+        }
+        for tool in &self.read_only {
+            if tool.trim().is_empty() || !self.tools.iter().any(|allowed| allowed == tool) {
+                return Err(format!(
+                    "assistant MCP grant {} read_only tool {} is not in its tools allowlist",
+                    self.id, tool
+                ));
+            }
+        }
+        for tool in &self.tools {
+            if tool.trim().is_empty() {
+                return Err(format!(
+                    "assistant MCP grant {} contains an empty tool name",
+                    self.id
+                ));
+            }
+            if !self.confirm.iter().any(|candidate| candidate == tool)
+                && !self.read_only.iter().any(|candidate| candidate == tool)
+            {
+                return Err(format!(
+                    "assistant MCP grant {} tool {} must be classified as confirm or read_only",
+                    self.id, tool
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn requires_confirmation(&self, tool: &str) -> bool {
+        self.confirm.iter().any(|candidate| candidate == tool)
+    }
+}
+
+fn validate_unique(grant_id: &str, field: &str, values: &[String]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for value in values {
+        if !seen.insert(value) {
+            return Err(format!(
+                "assistant MCP grant {grant_id} has duplicate {field} entry {value}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Host-local credential broker configuration.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HostCredentialsConfig {
+    /// OAuth credential store. Relative paths resolve against the config home.
+    /// The daemon writes it atomically with owner-only permissions.
+    #[serde(default = "default_credential_store")]
+    pub store: PathBuf,
+}
+
+fn default_credential_store() -> PathBuf {
+    PathBuf::from("credentials/oauth.json")
+}
+
+impl Default for HostCredentialsConfig {
+    fn default() -> Self {
+        Self {
+            store: default_credential_store(),
         }
     }
 }
@@ -900,6 +1103,139 @@ mod tests {
             config.daemon.pid_file.as_deref(),
             Some(Path::new("/tmp/ironclaw-farm/ironclawd.pid"))
         );
+    }
+
+    #[test]
+    fn assistant_example_config_is_valid() {
+        let config: HostConfig =
+            toml::from_str(include_str!("../../../configs/ironclawd.assistant.toml"))
+                .expect("assistant example config");
+        assert_eq!(config.assistant.agent.as_deref(), Some("owner"));
+        assert_eq!(config.assistant.mcp.len(), 1);
+        let grant = &config.assistant.mcp[0];
+        grant.validate().expect("assistant grant validates");
+        assert!(grant.requires_confirmation("send_gmail_message"));
+        assert!(!grant.requires_confirmation("search_gmail_messages"));
+        assert_eq!(
+            config.credentials.store,
+            PathBuf::from("../data/assistant/credentials/oauth.json")
+        );
+    }
+
+    #[test]
+    fn assistant_grants_reject_empty_protocol_version_and_credential() {
+        let mut grant = HostMcpGrant {
+            id: "gmail".to_string(),
+            server: "https://mcp.example.com/gmail".to_string(),
+            protocol_version: " ".to_string(),
+            credential: Some("gmail".to_string()),
+            tools: vec!["search".to_string()],
+            resources: Vec::new(),
+            scopes: Vec::new(),
+            data_classes: Vec::new(),
+            confirm: Vec::new(),
+            read_only: vec!["search".to_string()],
+        };
+        assert!(grant
+            .validate()
+            .expect_err("empty protocol version")
+            .contains("protocol_version"));
+        grant.protocol_version = "2025-06-18".to_string();
+        grant.credential = Some(" ".to_string());
+        assert!(grant
+            .validate()
+            .expect_err("empty credential")
+            .contains("credential"));
+    }
+
+    #[test]
+    fn assistant_grants_reject_confirm_tools_outside_the_allowlist() {
+        let mut grant = HostMcpGrant {
+            id: "gmail".to_string(),
+            server: "https://mcp.example.com/gmail".to_string(),
+            protocol_version: default_host_mcp_protocol_version(),
+            credential: Some("gmail".to_string()),
+            tools: vec!["search_messages".to_string()],
+            resources: Vec::new(),
+            scopes: Vec::new(),
+            data_classes: Vec::new(),
+            confirm: vec!["send_message".to_string()],
+            read_only: Vec::new(),
+        };
+        assert!(grant
+            .validate()
+            .expect_err("confirm outside allowlist")
+            .contains("not in its tools allowlist"));
+        grant.confirm.clear();
+        grant.read_only.push("delete_message".to_string());
+        assert!(grant
+            .validate()
+            .expect_err("read_only outside allowlist")
+            .contains("not in its tools allowlist"));
+        grant.read_only.clear();
+        assert!(grant
+            .validate()
+            .expect_err("unclassified tool rejected")
+            .contains("must be classified as confirm or read_only"));
+    }
+
+    #[test]
+    fn assistant_grants_reject_overlap_duplicates_and_remote_http() {
+        let mut grant = HostMcpGrant {
+            id: "gmail".to_string(),
+            server: "http://mcp.example.com/gmail".to_string(),
+            protocol_version: default_host_mcp_protocol_version(),
+            credential: None,
+            tools: vec!["search_messages".to_string(), "send_message".to_string()],
+            resources: Vec::new(),
+            scopes: Vec::new(),
+            data_classes: Vec::new(),
+            confirm: vec!["send_message".to_string()],
+            read_only: vec!["send_message".to_string()],
+        };
+        assert!(grant
+            .validate()
+            .expect_err("remote http rejected")
+            .contains("must use HTTPS"));
+        grant.server = "https://mcp.example.com/gmail".to_string();
+        assert!(grant
+            .validate()
+            .expect_err("overlap rejected")
+            .contains("cannot be both confirm and read_only"));
+        grant.read_only.clear();
+        grant.tools.push("send_message".to_string());
+        assert!(grant
+            .validate()
+            .expect_err("duplicates rejected")
+            .contains("duplicate tools entry"));
+    }
+
+    #[test]
+    fn assistant_grant_loopback_http_detection_cannot_be_spoofed() {
+        fn valid(server: &str) -> bool {
+            HostMcpGrant {
+                id: "gmail".to_string(),
+                server: server.to_string(),
+                protocol_version: default_host_mcp_protocol_version(),
+                credential: None,
+                tools: vec!["search_messages".to_string()],
+                resources: Vec::new(),
+                scopes: Vec::new(),
+                data_classes: Vec::new(),
+                confirm: Vec::new(),
+                read_only: vec!["search_messages".to_string()],
+            }
+            .validate()
+            .is_ok()
+        }
+
+        assert!(valid("http://127.0.0.1:8080/mcp"));
+        assert!(valid("http://localhost:8080/mcp"));
+        assert!(valid("http://[::1]:8080/mcp"));
+        assert!(valid("https://mcp.example.com/mcp"));
+        assert!(!valid("http://127.0.0.1.evil.example/mcp"));
+        assert!(!valid("http://localhost.evil.example/mcp"));
+        assert!(!valid("http://evil.example@127.0.0.1/mcp"));
     }
 
     #[test]

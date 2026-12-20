@@ -7,6 +7,7 @@
 
 # Local secrets
 .env
+/configs/credentials/
 
 # Editor
 .DS_Store

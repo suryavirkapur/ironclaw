@@ -1,3 +1,4 @@
+use crate::oauth::AuthConnectCommand;
 use crate::IronclawError;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,7 @@ pub struct CliArgs {
     pub pid_file: Option<PathBuf>,
     pub config: Option<PathBuf>,
     pub gateway_command: Option<GatewayCommand>,
+    pub auth_command: Option<AuthConnectCommand>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +55,9 @@ impl CliArgs {
                 "gateway" => {
                     cli.gateway_command = Some(parse_gateway_subcommand(&mut args)?);
                 }
+                "auth" => {
+                    cli.auth_command = Some(parse_auth_subcommand(&mut args)?);
+                }
                 "--pid-file" => {
                     let Some(path) = args.next() else {
                         return Err(IronclawError::new("missing value for --pid-file"));
@@ -69,7 +74,11 @@ impl CliArgs {
     }
 
     pub fn should_spawn_daemon(&self) -> bool {
-        self.daemon && !self.daemon_child && self.gateway_command.is_none() && !self.init
+        self.daemon
+            && !self.daemon_child
+            && self.gateway_command.is_none()
+            && self.auth_command.is_none()
+            && !self.init
     }
 }
 
@@ -82,6 +91,8 @@ Usage:
   ironclawd [OPTIONS]
   ironclawd init [--config FILE]
   ironclawd --stop [--config FILE] [--pid-file FILE]
+  ironclawd [--config FILE] auth connect <google|microsoft|generic> --credential NAME --client-id ID --scopes a,b
+    generic also requires --authorization-endpoint URL and --token-endpoint URL
 
 With no --config, the first start writes ~/.config/ironclaw/ironclawd.toml and
 the folders next to it, then reads that file. Relative paths in the file are
@@ -104,6 +115,72 @@ Install:
   cargo install --path crates/ironclawd --features firecracker
   cargo install --path crates/ironclaw-cli"
     );
+}
+
+fn parse_auth_subcommand(
+    args: &mut impl Iterator<Item = String>,
+) -> Result<AuthConnectCommand, IronclawError> {
+    let Some(subcommand) = args.next() else {
+        return Err(IronclawError::new("missing auth subcommand"));
+    };
+    if subcommand != "connect" {
+        return Err(IronclawError::new(format!(
+            "unknown auth subcommand: {subcommand}"
+        )));
+    }
+    let Some(provider) = args.next() else {
+        return Err(IronclawError::new("missing auth provider"));
+    };
+    let mut credential = None;
+    let mut scopes = Vec::new();
+    let mut client_id = None;
+    let mut client_secret = None;
+    let mut authorization_endpoint = None;
+    let mut token_endpoint = None;
+    while let Some(flag) = args.next() {
+        let value = |args: &mut dyn Iterator<Item = String>, name: &str| {
+            args.next()
+                .ok_or_else(|| IronclawError::new(format!("missing value for {name}")))
+        };
+        match flag.as_str() {
+            "--credential" => credential = Some(value(args, "--credential")?),
+            "--client-id" => client_id = Some(value(args, "--client-id")?),
+            "--client-secret" => client_secret = Some(value(args, "--client-secret")?),
+            "--scopes" => {
+                let raw = value(args, "--scopes")?;
+                scopes.extend(split_scopes(&raw));
+            }
+            "--scope" => scopes.push(value(args, "--scope")?),
+            "--authorization-endpoint" => {
+                authorization_endpoint = Some(value(args, "--authorization-endpoint")?)
+            }
+            "--token-endpoint" => token_endpoint = Some(value(args, "--token-endpoint")?),
+            _ => {
+                return Err(IronclawError::new(format!(
+                    "unknown auth connect argument: {flag}"
+                )))
+            }
+        }
+    }
+    let credential = credential.ok_or_else(|| IronclawError::new("missing --credential"))?;
+    let client_id = client_id.ok_or_else(|| IronclawError::new("missing --client-id"))?;
+    scopes.retain(|scope| !scope.trim().is_empty());
+    Ok(AuthConnectCommand {
+        provider,
+        credential,
+        scopes,
+        client_id,
+        client_secret,
+        authorization_endpoint,
+        token_endpoint,
+    })
+}
+
+fn split_scopes(raw: &str) -> Vec<String> {
+    raw.split([',', ' ', '\n', '\t'])
+        .filter(|scope| !scope.trim().is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn parse_gateway_subcommand(
@@ -300,5 +377,26 @@ mod tests {
         );
         assert!(cli.init);
         assert!(!cli.should_spawn_daemon());
+    }
+
+    #[test]
+    fn parses_auth_connect_command() {
+        let cli = CliArgs::from_args([
+            "auth".to_string(),
+            "connect".to_string(),
+            "google".to_string(),
+            "--credential".to_string(),
+            "gmail".to_string(),
+            "--client-id".to_string(),
+            "client".to_string(),
+            "--scopes".to_string(),
+            "gmail.readonly,gmail.send".to_string(),
+        ])
+        .expect("parse");
+        assert!(!cli.should_spawn_daemon());
+        let command = cli.auth_command.expect("auth command");
+        assert_eq!(command.provider, "google");
+        assert_eq!(command.credential, "gmail");
+        assert_eq!(command.scopes, vec!["gmail.readonly", "gmail.send"]);
     }
 }

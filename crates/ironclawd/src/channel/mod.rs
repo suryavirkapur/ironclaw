@@ -96,7 +96,10 @@ pub(crate) trait Channel: Send + Sync {
         user_id.to_string()
     }
 
-    fn initial_user_id(&self, _state: &AppState) -> String {
+    /// Agent identity for a conversation. Channels with several senders can
+    /// isolate them; e.g. WhatsApp contacts never inherit the owner's personal
+    /// MCP grants.
+    fn initial_user_id(&self, _state: &AppState, _conversation_id: &str) -> String {
         "owner".to_string()
     }
 
@@ -307,7 +310,7 @@ fn load_channel_session<C: Channel>(
     channel: &C,
     conversation_id: &str,
 ) -> Result<Session, IronclawError> {
-    let user_id = channel.initial_user_id(state);
+    let user_id = channel.initial_user_id(state, conversation_id);
     let session_id = channel.session_id(conversation_id, &user_id);
     let runtime_id = channel.runtime_id(conversation_id, &user_id, &session_id);
     let transcript_path = channel_transcript_path(
@@ -448,6 +451,27 @@ async fn handle_channel_text<C: Channel>(
     };
     let user_text = incoming_agent_text(incoming);
     session.append_user_message(&user_text, message_timestamp)?;
+
+    // A `YES <code>` reply from the user releases a parked side-effecting MCP
+    // action. Only this ingress path may consume codes; model and tool output
+    // never reach it.
+    if let Some(output) = crate::mcp_confirmation_response_for_user_message(
+        state,
+        &session.user_id,
+        &incoming_user_text(incoming),
+    )
+    .await?
+    {
+        send_channel_text(
+            channel,
+            &session.conversation_id,
+            &output,
+            incoming.reply.as_ref(),
+        )
+        .await?;
+        session.append_assistant_message(&output, now_ms().unwrap_or(0))?;
+        return Ok(());
+    }
 
     if let Err(err) = summarize_channel_session_memory(state, session) {
         tracing::warn!("{} memory summarize failed: {err}", channel.name());

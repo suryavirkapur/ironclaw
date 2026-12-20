@@ -1,7 +1,7 @@
 use super::{channel_transcript_path, Channel, IncomingMessage, ReplyReference, Session};
 use crate::{
-    create_channel_farm_task, now_ms, resolve_owner_user_id, validate_inbound_upload, AppState,
-    ChannelSource, IronclawError, MAX_INBOUND_FILE_BYTES,
+    create_channel_farm_task, now_ms, validate_inbound_upload, AppState, IronclawError,
+    MAX_INBOUND_FILE_BYTES,
 };
 use common::proto::ironclaw::{Artifact, UploadedFile};
 use serde::{Deserialize, Serialize};
@@ -495,13 +495,10 @@ impl Channel for TelegramChannel {
         telegram_agent_session_id(chat_id, user_id)
     }
 
-    fn initial_user_id(&self, state: &AppState) -> String {
-        state
-            .host_config
-            .farm
-            .entry_agent
-            .clone()
-            .unwrap_or_else(|| resolve_owner_user_id(ChannelSource::Telegram, None))
+    fn initial_user_id(&self, state: &AppState, _conversation_id: &str) -> String {
+        // Telegram admits only the owner chat, so it always gets the owner's
+        // (personal assistant) identity.
+        crate::telegram_default_agent(&state.host_config)
     }
 
     async fn seed_conversation_ids(&self, _state: &AppState) -> Vec<String> {

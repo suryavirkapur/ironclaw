@@ -3,7 +3,7 @@ use crate::whatsapp::{
     markdown_to_whatsapp, send_whatsapp_artifact, send_whatsapp_message_with_reply,
     send_whatsapp_typing, start_whatsapp_bot, IncomingWhatsAppMessage,
 };
-use crate::{resolve_owner_user_id, ChannelSource, IronclawError, MAX_INBOUND_FILE_BYTES};
+use crate::{IronclawError, MAX_INBOUND_FILE_BYTES};
 use common::config::HostWhatsAppConfig;
 use common::proto::ironclaw::Artifact;
 use std::path::Path as StdPath;
@@ -16,6 +16,9 @@ pub(crate) struct WhatsAppChannel {
     client: Arc<Client>,
     rx: mpsc::Receiver<IncomingWhatsAppMessage>,
     config: HostWhatsAppConfig,
+    /// User keys (phone number and LID) of the linked account, used to tell the
+    /// owner's self-chat apart from contacts. Empty until the client reports them.
+    own_user_keys: std::sync::Mutex<Vec<String>>,
 }
 
 impl WhatsAppChannel {
@@ -29,7 +32,45 @@ impl WhatsAppChannel {
         rx: mpsc::Receiver<IncomingWhatsAppMessage>,
         config: HostWhatsAppConfig,
     ) -> Self {
-        Self { client, rx, config }
+        Self {
+            client,
+            rx,
+            config,
+            own_user_keys: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn refresh_own_user_keys(&self) {
+        let missing = self
+            .own_user_keys
+            .lock()
+            .map(|keys| keys.is_empty())
+            .unwrap_or(false);
+        if !missing {
+            return;
+        }
+        let keys = [self.client.get_pn().await, self.client.get_lid().await]
+            .into_iter()
+            .flatten()
+            .map(|jid| crate::whatsapp_user_key(&jid.to_string()))
+            .filter(|key| !key.is_empty())
+            .collect::<Vec<_>>();
+        if keys.is_empty() {
+            tracing::warn!(
+                "whatsapp own identity unavailable; self-chat personal assistant access stays disabled"
+            );
+            return;
+        }
+        if let Ok(mut own) = self.own_user_keys.lock() {
+            *own = keys;
+        }
+    }
+
+    fn is_self_chat(&self, conversation_id: &str) -> bool {
+        self.own_user_keys
+            .lock()
+            .map(|keys| crate::whatsapp_is_self_chat(conversation_id, &keys))
+            .unwrap_or(false)
     }
 }
 
@@ -74,6 +115,7 @@ impl Channel for WhatsAppChannel {
 
     async fn recv(&mut self) -> Option<IncomingMessage> {
         let incoming = self.rx.recv().await?;
+        self.refresh_own_user_keys().await;
         let inbound_reply_context = incoming
             .quoted_text
             .as_deref()
@@ -132,13 +174,14 @@ impl Channel for WhatsAppChannel {
         "whatsapp.transcript.json"
     }
 
-    fn initial_user_id(&self, state: &crate::AppState) -> String {
-        state
-            .host_config
-            .farm
-            .entry_agent
-            .clone()
-            .unwrap_or_else(|| resolve_owner_user_id(ChannelSource::WhatsApp, None))
+    fn initial_user_id(&self, state: &crate::AppState, conversation_id: &str) -> String {
+        // The owner's self-chat gets the personal assistant; allowlisted contacts
+        // and groups get their own identity once personal MCP grants exist.
+        crate::whatsapp_channel_agent(
+            &state.host_config,
+            conversation_id,
+            self.is_self_chat(conversation_id),
+        )
     }
 
     fn session_id(&self, conversation_id: &str, user_id: &str) -> String {
@@ -146,7 +189,8 @@ impl Channel for WhatsAppChannel {
     }
 
     async fn seed_conversation_ids(&self, state: &crate::AppState) -> Vec<String> {
-        let user_id = self.initial_user_id(state);
+        self.refresh_own_user_keys().await;
+        let user_id = crate::whatsapp_default_agent(&state.host_config);
         let own_pn = self.client.get_pn().await;
         let own_lid = self.client.get_lid().await;
         seeded_whatsapp_conversation_ids(&state.host_config.storage.users_root, &user_id)
