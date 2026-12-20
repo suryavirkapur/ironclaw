@@ -69,8 +69,9 @@ pub(crate) fn agent_id_for_whatsapp(
 /// Construct the host-only execution policy for an agent identity.
 ///
 /// Only the configured owner assistant can receive owner-configured host
-/// privileges. WhatsApp contact/group identities and all other agents remain
-/// confined to their own host workspace.
+/// privileges. WhatsApp contact/group identities receive the stricter
+/// non-owner policy; other pre-existing agent identities retain the historic
+/// sandboxed host-tool behavior.
 pub(crate) fn host_tool_policy_for_agent(config: &HostConfig, agent_id: &str) -> HostToolPolicy {
     if agent_id == whatsapp_default_agent(config) {
         let permissions = &config.permissions;
@@ -93,15 +94,19 @@ pub(crate) fn host_tool_policy_for_agent(config: &HostConfig, agent_id: &str) ->
         };
     }
 
-    HostToolPolicy {
-        unrestricted_fs: false,
-        allow_bash: config.permissions.non_owner_allow_bash,
-        unrestricted_commands: false,
-        allow_network_commands: false,
-        command_timeout_seconds: 10,
-        extra_read_dirs: Vec::new(),
-        extra_write_dirs: Vec::new(),
+    if agent_id.starts_with("whatsapp-contact-") || agent_id.starts_with("whatsapp-group-") {
+        return HostToolPolicy {
+            unrestricted_fs: false,
+            allow_bash: config.permissions.non_owner_allow_bash,
+            unrestricted_commands: false,
+            allow_network_commands: false,
+            command_timeout_seconds: 10,
+            extra_read_dirs: Vec::new(),
+            extra_write_dirs: Vec::new(),
+        };
     }
+
+    HostToolPolicy::sandboxed_default()
 }
 
 pub(crate) fn normalize_whatsapp_key(value: &str) -> String {
@@ -269,6 +274,16 @@ mod tests {
         let allowed = host_tool_policy_for_agent(&config, "whatsapp-group-120363000000000000");
         assert!(allowed.allow_bash);
         assert!(!allowed.unrestricted_commands);
+    }
+
+    #[test]
+    fn unrelated_agent_identities_keep_historic_sandboxed_policy() {
+        let config = test_config();
+        let policy = host_tool_policy_for_agent(&config, "worker");
+        assert_eq!(
+            policy,
+            crate::host_tools::HostToolPolicy::sandboxed_default()
+        );
     }
 
     #[test]
