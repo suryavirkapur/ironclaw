@@ -2799,6 +2799,8 @@ async fn host_plan_tool_response(
         memory_block.push_str("\n\n");
         memory_block.push_str(&prompt_context);
     }
+    memory_block.push_str("\n\n");
+    memory_block.push_str(GUEST_EXECUTION_ENVIRONMENT);
     const HOST_PLANNER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
     let tool_specs = tool_specs_for_agent(state, user_id, allowed_tools);
     let planning = state.llm_client.plan_tool_or_answer(
@@ -3434,6 +3436,16 @@ fn personal_mcp_prompt_context(state: &AppState, agent_id: &str) -> String {
     lines.join("\n")
 }
 
+const HOST_EXECUTION_ENVIRONMENT: &str = "Execution environment: host-only mode, no sandbox. \
+Your tools run directly inside the ironclawd daemon on the owner's own computer. file_read and \
+file_write operate on a workspace directory on that computer. There is no shell or code \
+execution in this mode; only the tools you were given exist. Say this plainly if asked where you \
+run; do not claim to be in a VM or on a remote server.";
+
+const GUEST_EXECUTION_ENVIRONMENT: &str = "Execution environment: sandboxed. Local tools (shell, \
+files, browser, code) run inside an isolated Firecracker microVM on the owner's computer; \
+personal integrations such as mail and calendar are brokered by the host.";
+
 fn agent_prompt_context(state: &AppState, agent_id: &str) -> String {
     let organization = agent_organization_context(&state.farm_registry, agent_id);
     let personal = personal_mcp_prompt_context(state, agent_id);
@@ -3610,6 +3622,8 @@ async fn run_host_turn(
         memory_block.push_str("\n\n");
         memory_block.push_str(&prompt_context);
     }
+    memory_block.push_str("\n\n");
+    memory_block.push_str(HOST_EXECUTION_ENVIRONMENT);
     let tool_specs = tool_specs_for_agent(state, user_id, allowed_tools);
     let mut observations = Vec::new();
 
