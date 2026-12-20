@@ -10,6 +10,7 @@ mod llm_client;
 mod mcp;
 mod soul_guard;
 mod whatsapp;
+mod whatsapp_cloud;
 
 use auth_transport::AuthenticatedTransport;
 use axum::extract::{Path, Query, State};
@@ -23,7 +24,7 @@ use base64::Engine as _;
 use common::agent::{
     AgentPlan as ToolPlan, PlannedToolCall, ToolObservation as ToolLoopObservation,
 };
-use common::config::{GuestConfig, HostConfig, HostExecutionMode};
+use common::config::{GuestConfig, HostConfig, HostExecutionMode, HostWhatsAppProvider};
 #[cfg(feature = "firecracker")]
 use common::firecracker::{FirecrackerManager, FirecrackerManagerConfig};
 use common::firecracker::{StubVmManager, VmConfig, VmInstance, VmManager};
@@ -150,7 +151,11 @@ async fn run_server(
     } else {
         None
     };
-    let run_whatsapp = should_enable_whatsapp(&config);
+    let whatsapp_enabled = should_enable_whatsapp(&config);
+    let run_whatsapp =
+        whatsapp_enabled && config.whatsapp.provider == HostWhatsAppProvider::LinkedDevice;
+    let run_whatsapp_cloud =
+        whatsapp_enabled && config.whatsapp.provider == HostWhatsAppProvider::CloudApi;
     let whatsapp_config = if run_whatsapp {
         Some(config.whatsapp.clone())
     } else {
@@ -247,6 +252,24 @@ async fn run_server(
                 let channel = channel::whatsapp::WhatsAppChannel::start(wa_config).await?;
                 channel::run_channel_loop(whatsapp_state, channel, rx).await
             }))
+        }
+    } else if run_whatsapp_cloud {
+        match state
+            .whatsapp_cloud
+            .as_ref()
+            .and_then(|runtime| runtime.take_channel())
+        {
+            Some(channel) => {
+                let whatsapp_state = state.clone();
+                let rx = shutdown_rx.clone();
+                Some(tokio::spawn(async move {
+                    channel::run_channel_loop(whatsapp_state, channel, rx).await
+                }))
+            }
+            None => {
+                tracing::warn!("whatsapp cloud api enabled but its runtime is unavailable");
+                None
+            }
         }
     } else {
         None
@@ -487,6 +510,7 @@ struct AppState {
     ws_tickets: Arc<std::sync::Mutex<HashMap<String, WsTicketRecord>>>,
     mcp_gateway: Arc<mcp::McpGateway>,
     farm_agent_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    whatsapp_cloud: Option<whatsapp_cloud::WhatsAppCloudRuntime>,
 }
 
 impl AppState {
@@ -584,6 +608,7 @@ impl AppState {
                 .map_err(|err| {
                     IronclawError::new(format!("farm artifact store init failed: {err}"))
                 })?;
+        let whatsapp_cloud = whatsapp_cloud::WhatsAppCloudRuntime::from_config(&config)?;
         Ok(Self {
             host_config: Arc::new(config),
             llm_client,
@@ -603,6 +628,7 @@ impl AppState {
             ws_tickets: Arc::new(std::sync::Mutex::new(HashMap::new())),
             mcp_gateway,
             farm_agent_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            whatsapp_cloud,
         })
     }
 

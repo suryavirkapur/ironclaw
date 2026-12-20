@@ -190,7 +190,7 @@ fn format_inbound_reply_context(quoted: &str) -> Option<String> {
     ))
 }
 
-fn whatsapp_error_message(err: &IronclawError) -> String {
+pub(crate) fn whatsapp_error_message(err: &IronclawError) -> String {
     let raw = err.to_string();
     let detail = raw.strip_prefix("ironclawd error: ").unwrap_or(&raw);
     let first_line = detail.lines().next().unwrap_or(detail).trim();

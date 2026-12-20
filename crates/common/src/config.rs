@@ -195,10 +195,20 @@ fn default_telegram_poll_timeout_seconds() -> u64 {
     30
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HostWhatsAppProvider {
+    #[default]
+    LinkedDevice,
+    CloudApi,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HostWhatsAppConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub provider: HostWhatsAppProvider,
     #[serde(default = "default_whatsapp_session_dir", alias = "session_db_path")]
     pub session_dir: String,
     #[serde(default = "default_whatsapp_auth_method")]
@@ -209,6 +219,18 @@ pub struct HostWhatsAppConfig {
     pub allowlist: Vec<String>,
     #[serde(default = "default_whatsapp_self_chat")]
     pub self_chat_enabled: bool,
+    #[serde(default)]
+    pub phone_number_id: Option<String>,
+    #[serde(default = "default_whatsapp_graph_api_version")]
+    pub graph_api_version: String,
+    #[serde(default = "default_whatsapp_access_token_env")]
+    pub access_token_env: String,
+    #[serde(default = "default_whatsapp_app_secret_env")]
+    pub app_secret_env: String,
+    #[serde(default = "default_whatsapp_verify_token_env")]
+    pub verify_token_env: String,
+    #[serde(default)]
+    pub verify_token: Option<String>,
     /// Group JIDs (or bare group ids) the linked account may answer in.
     #[serde(default)]
     pub groups: Vec<String>,
@@ -278,10 +300,27 @@ fn default_whatsapp_transcription_api_key_env() -> String {
     "OPENAI_API_KEY".to_string()
 }
 
+fn default_whatsapp_graph_api_version() -> String {
+    "v24.0".to_string()
+}
+
+fn default_whatsapp_access_token_env() -> String {
+    "WHATSAPP_ACCESS_TOKEN".to_string()
+}
+
+fn default_whatsapp_app_secret_env() -> String {
+    "WHATSAPP_APP_SECRET".to_string()
+}
+
+fn default_whatsapp_verify_token_env() -> String {
+    "WHATSAPP_VERIFY_TOKEN".to_string()
+}
+
 impl Default for HostWhatsAppConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            provider: HostWhatsAppProvider::default(),
             session_dir: default_whatsapp_session_dir(),
             auth_method: default_whatsapp_auth_method(),
             qr_timeout_ms: default_whatsapp_qr_timeout_ms(),
@@ -291,6 +330,12 @@ impl Default for HostWhatsAppConfig {
             require_mention: default_whatsapp_require_mention(),
             max_media_bytes: default_whatsapp_max_media_bytes(),
             transcription: HostWhatsAppTranscriptionConfig::default(),
+            phone_number_id: None,
+            graph_api_version: default_whatsapp_graph_api_version(),
+            access_token_env: default_whatsapp_access_token_env(),
+            app_secret_env: default_whatsapp_app_secret_env(),
+            verify_token_env: default_whatsapp_verify_token_env(),
+            verify_token: None,
         }
     }
 }
@@ -787,6 +832,33 @@ mod tests {
         assert!(config.whatsapp.transcription.base_url.is_empty());
         assert_eq!(config.whatsapp.transcription.model, "whisper-1");
         assert_eq!(config.whatsapp.transcription.api_key_env, "OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn whatsapp_existing_config_defaults_to_linked_device() {
+        let config: HostConfig =
+            toml::from_str(include_str!("../../../configs/ironclawd.whatsapp.toml"))
+                .expect("existing whatsapp config");
+        assert!(config.whatsapp.enabled);
+        assert_eq!(config.whatsapp.provider, HostWhatsAppProvider::LinkedDevice);
+    }
+
+    #[test]
+    fn whatsapp_cloud_config_is_valid() {
+        let config: HostConfig = toml::from_str(include_str!(
+            "../../../configs/ironclawd.whatsapp-cloud.toml"
+        ))
+        .expect("whatsapp cloud config");
+        assert!(config.whatsapp.enabled);
+        assert_eq!(config.whatsapp.provider, HostWhatsAppProvider::CloudApi);
+        assert_eq!(config.whatsapp.graph_api_version, "v24.0");
+        assert_eq!(config.whatsapp.access_token_env, "WHATSAPP_ACCESS_TOKEN");
+        assert!(config.whatsapp.verify_token.is_none());
+        assert!(config
+            .security
+            .allowed_channels
+            .iter()
+            .any(|channel| channel == "whatsapp"));
     }
 
     #[test]

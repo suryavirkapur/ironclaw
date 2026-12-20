@@ -1,5 +1,7 @@
 whatsapp setup for ironclawd
 
+for the official whatsapp business cloud api, see docs/whatsapp_cloud_api_setup.md
+
 prerequisites
 - rust toolchain installed
 - valid host config at ~/.config/ironclaw/ironclawd.toml or IRONCLAWD_CONFIG
