@@ -1325,6 +1325,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, query: WsQuery) {
                             &host_allowed_tools,
                             text.as_str(),
                             None,
+                            None,
                         )
                         .await
                         {
@@ -3517,12 +3518,90 @@ fn tool_plan_to_json(plan: &ToolPlan) -> Result<String, String> {
     serde_json::to_string(plan).map_err(|err| err.to_string())
 }
 
+pub(crate) struct HostReactionContext<'a> {
+    pub channel: &'a dyn crate::channel::Channel,
+    pub conversation_id: &'a str,
+    pub default_reply: Option<&'a crate::channel::ReplyReference>,
+}
+
+async fn execute_whatsapp_react_tool(
+    ctx: &HostReactionContext<'_>,
+    raw_input: &str,
+) -> (bool, String) {
+    let parsed: serde_json::Value = match serde_json::from_str(raw_input) {
+        Ok(value) => value,
+        Err(err) => {
+            return (
+                false,
+                format!("whatsapp_react input is invalid JSON: {err}"),
+            )
+        }
+    };
+    let Some(emoji) = parsed.get("emoji").and_then(serde_json::Value::as_str) else {
+        return (
+            false,
+            "whatsapp_react requires an 'emoji' string".to_string(),
+        );
+    };
+    let explicit_id = parsed
+        .get("message_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+
+    let owned_target;
+    let target = if let Some(message_id) = explicit_id {
+        if let Some(default) = ctx.default_reply.filter(|r| r.message_id == message_id) {
+            default
+        } else {
+            owned_target = crate::channel::ReplyReference {
+                message_id: message_id.to_string(),
+                sender_id: ctx
+                    .default_reply
+                    .map(|r| r.sender_id.clone())
+                    .unwrap_or_default(),
+                conversation_id: ctx.conversation_id.to_string(),
+                quoted_text: None,
+            };
+            &owned_target
+        }
+    } else if let Some(default) = ctx.default_reply {
+        default
+    } else {
+        return (
+            false,
+            "whatsapp_react needs an explicit message_id when there is no quotable message"
+                .to_string(),
+        );
+    };
+
+    match ctx
+        .channel
+        .send_reaction(ctx.conversation_id, target, emoji)
+        .await
+    {
+        Ok(()) => {
+            let trimmed = emoji.trim();
+            if trimmed.is_empty() {
+                (true, format!("removed reaction on {}", target.message_id))
+            } else {
+                (
+                    true,
+                    format!("reacted with {trimmed} on {}", target.message_id),
+                )
+            }
+        }
+        Err(err) => (false, format!("whatsapp_react failed: {err}")),
+    }
+}
+
 async fn run_host_turn(
     state: &AppState,
     user_id: &str,
     allowed_tools: &[String],
     user_text: &str,
     history: Option<&[ConversationMessage]>,
+    reaction_ctx: Option<&HostReactionContext<'_>>,
 ) -> Result<String, IronclawError> {
     let mut memory_block =
         load_memory_block(state, user_id, user_text, MEMORY_PROMPT_BUDGET_CHARS)?;
@@ -3553,21 +3632,35 @@ async fn run_host_turn(
             ToolPlan::Tools { calls } => calls,
         };
         for PlannedToolCall { tool, input } in calls {
-            let request = common::proto::ironclaw::ToolCallRequest {
-                call_id: observations.len() as u64 + 1,
-                tool: tool.clone(),
-                input: input.clone(),
+            let (ok, output) = if tool == "whatsapp_react" {
+                if !allowed_tools.iter().any(|t| t == "whatsapp_react") {
+                    (false, "tool not allowed: whatsapp_react".to_string())
+                } else if let Some(ctx) = reaction_ctx {
+                    execute_whatsapp_react_tool(ctx, &input).await
+                } else {
+                    (
+                        false,
+                        "whatsapp_react is only available inside a WhatsApp channel turn"
+                            .to_string(),
+                    )
+                }
+            } else {
+                let request = common::proto::ironclaw::ToolCallRequest {
+                    call_id: observations.len() as u64 + 1,
+                    tool: tool.clone(),
+                    input: input.clone(),
+                };
+                execute_requested_host_tool(
+                    state,
+                    user_id,
+                    "host-only",
+                    &request,
+                    allowed_tools,
+                    history,
+                    None,
+                )
+                .await
             };
-            let (ok, output) = execute_requested_host_tool(
-                state,
-                user_id,
-                "host-only",
-                &request,
-                allowed_tools,
-                history,
-                None,
-            )
-            .await;
             observations.push(ToolLoopObservation {
                 iteration: observations.len() + 1,
                 tool,

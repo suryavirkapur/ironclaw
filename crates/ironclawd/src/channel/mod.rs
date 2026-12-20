@@ -557,8 +557,15 @@ async fn handle_channel_text_once<C: Channel>(
         return Ok(message);
     }
 
-    let host_allowed_tools = allowed_tools_for_agent(state, &session.user_id);
+    let mut host_allowed_tools = allowed_tools_for_agent(state, &session.user_id);
     if state.execution_mode == RuntimeExecutionMode::HostOnly {
+        if channel.name() == "whatsapp"
+            && !host_allowed_tools
+                .iter()
+                .any(|tool| tool == "whatsapp_react")
+        {
+            host_allowed_tools.push("whatsapp_react".to_string());
+        }
         let mut turn_text = incoming_agent_text(incoming);
         if let Some(upload) = incoming.upload.as_ref() {
             let staged = host_workspace_root(&session.user_id)
@@ -588,12 +595,18 @@ async fn handle_channel_text_once<C: Channel>(
                 }
             }
         }
+        let reaction_ctx = crate::HostReactionContext {
+            channel,
+            conversation_id: &session.conversation_id,
+            default_reply: incoming.reply.as_ref(),
+        };
         let output = run_host_turn(
             state,
             &session.user_id,
             &host_allowed_tools,
             &turn_text,
             Some(history),
+            Some(&reaction_ctx),
         )
         .await?;
         send_channel_text(
