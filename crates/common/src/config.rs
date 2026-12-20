@@ -1,5 +1,6 @@
 use crate::logging::LogLevel;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -31,6 +32,56 @@ pub struct HostConfig {
     pub assistant: HostAssistantConfig,
     #[serde(default)]
     pub credentials: HostCredentialsConfig,
+    #[serde(default)]
+    pub permissions: HostPermissionsConfig,
+}
+
+/// Host-command and filesystem permissions for host-only personal-assistant execution.
+///
+/// The defaults are deliberately restrictive so an existing configuration does
+/// not gain new host privileges merely by upgrading IronClaw.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HostPermissionsConfig {
+    /// Allow the owner identity unrestricted host filesystem and command access.
+    #[serde(default)]
+    pub owner_unrestricted_host: bool,
+    /// Timeout for owner shell commands.
+    #[serde(default = "default_owner_command_timeout_seconds")]
+    pub owner_command_timeout_seconds: u64,
+    /// Permit curl/wget/ssh/scp/netcat-style commands for the owner when command
+    /// execution is otherwise restricted.
+    #[serde(default)]
+    pub owner_allow_network_commands: bool,
+    /// Additional host directories the owner may read.
+    #[serde(default)]
+    pub owner_extra_read_dirs: Vec<String>,
+    /// Additional host directories the owner may write.
+    #[serde(default)]
+    pub owner_extra_write_dirs: Vec<String>,
+    /// Allow the owner-facing assistant to use delegated sub-agent tasks.
+    #[serde(default)]
+    pub owner_subagents_enabled: bool,
+    /// Permit non-owner WhatsApp contacts/groups to execute sandboxed shell commands.
+    #[serde(default)]
+    pub non_owner_allow_bash: bool,
+}
+
+impl Default for HostPermissionsConfig {
+    fn default() -> Self {
+        Self {
+            owner_unrestricted_host: false,
+            owner_command_timeout_seconds: default_owner_command_timeout_seconds(),
+            owner_allow_network_commands: false,
+            owner_extra_read_dirs: Vec::new(),
+            owner_extra_write_dirs: Vec::new(),
+            owner_subagents_enabled: false,
+            non_owner_allow_bash: false,
+        }
+    }
+}
+
+fn default_owner_command_timeout_seconds() -> u64 {
+    120
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -207,6 +258,16 @@ pub enum HostWhatsAppProvider {
     CloudApi,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HostWhatsAppRole {
+    Owner,
+    Family,
+    #[default]
+    Friend,
+    Guest,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HostWhatsAppConfig {
     #[serde(default)]
@@ -257,6 +318,15 @@ pub struct HostWhatsAppConfig {
     /// Optional OpenAI-compatible audio transcription endpoint configuration.
     #[serde(default)]
     pub transcription: HostWhatsAppTranscriptionConfig,
+    /// Role assignments keyed by raw JID, normalized phone/LID, or group JID.
+    #[serde(default)]
+    pub roles: BTreeMap<String, HostWhatsAppRole>,
+    /// Role used for a group conversation without an explicit role assignment.
+    #[serde(default)]
+    pub default_group_role: HostWhatsAppRole,
+    /// Role used for an allowlisted direct contact without an explicit role assignment.
+    #[serde(default)]
+    pub default_allowlist_role: HostWhatsAppRole,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -351,6 +421,9 @@ impl Default for HostWhatsAppConfig {
             app_secret_env: default_whatsapp_app_secret_env(),
             verify_token_env: default_whatsapp_verify_token_env(),
             verify_token: None,
+            roles: BTreeMap::new(),
+            default_group_role: HostWhatsAppRole::Friend,
+            default_allowlist_role: HostWhatsAppRole::Friend,
         }
     }
 }
@@ -443,6 +516,7 @@ impl HostConfig {
             farm: HostFarmConfig::default(),
             assistant: HostAssistantConfig::default(),
             credentials: HostCredentialsConfig::default(),
+            permissions: HostPermissionsConfig::default(),
         }
     }
 }
@@ -1055,6 +1129,75 @@ mod tests {
                 .expect("existing whatsapp config");
         assert!(config.whatsapp.enabled);
         assert_eq!(config.whatsapp.provider, HostWhatsAppProvider::LinkedDevice);
+    }
+
+    #[test]
+    fn whatsapp_roles_and_host_permissions_have_safe_backwards_compatible_defaults() {
+        let config: HostConfig =
+            toml::from_str(include_str!("../../../configs/ironclawd.whatsapp.toml"))
+                .expect("existing whatsapp config");
+        assert!(config.whatsapp.roles.is_empty());
+        assert_eq!(config.whatsapp.default_group_role, HostWhatsAppRole::Friend);
+        assert_eq!(
+            config.whatsapp.default_allowlist_role,
+            HostWhatsAppRole::Friend
+        );
+        assert!(!config.permissions.owner_unrestricted_host);
+        assert_eq!(config.permissions.owner_command_timeout_seconds, 120);
+        assert!(!config.permissions.owner_allow_network_commands);
+        assert!(config.permissions.owner_extra_read_dirs.is_empty());
+        assert!(config.permissions.owner_extra_write_dirs.is_empty());
+        assert!(!config.permissions.owner_subagents_enabled);
+        assert!(!config.permissions.non_owner_allow_bash);
+    }
+
+    #[test]
+    fn whatsapp_roles_and_host_permissions_deserialize_snake_case() {
+        let mut config = HostConfig::default_for_local(PathBuf::from("/tmp/ironclaw-test-users"));
+        let raw = r#"
+default_group_role = "guest"
+default_allowlist_role = "family"
+
+[roles]
+"15551234567" = "family"
+"120363000000000000@g.us" = "guest"
+"#;
+        config.whatsapp = toml::from_str(raw).expect("whatsapp roles config");
+        assert_eq!(config.whatsapp.default_group_role, HostWhatsAppRole::Guest);
+        assert_eq!(
+            config.whatsapp.default_allowlist_role,
+            HostWhatsAppRole::Family
+        );
+        assert_eq!(
+            config.whatsapp.roles.get("15551234567"),
+            Some(&HostWhatsAppRole::Family)
+        );
+
+        config.permissions = toml::from_str(
+            r#"
+owner_unrestricted_host = true
+owner_command_timeout_seconds = 45
+owner_allow_network_commands = true
+owner_extra_read_dirs = ["/opt/templates"]
+owner_extra_write_dirs = ["/opt/output"]
+owner_subagents_enabled = true
+non_owner_allow_bash = true
+"#,
+        )
+        .expect("permissions config");
+        assert!(config.permissions.owner_unrestricted_host);
+        assert_eq!(config.permissions.owner_command_timeout_seconds, 45);
+        assert!(config.permissions.owner_allow_network_commands);
+        assert_eq!(
+            config.permissions.owner_extra_read_dirs,
+            vec!["/opt/templates".to_string()]
+        );
+        assert_eq!(
+            config.permissions.owner_extra_write_dirs,
+            vec!["/opt/output".to_string()]
+        );
+        assert!(config.permissions.owner_subagents_enabled);
+        assert!(config.permissions.non_owner_allow_bash);
     }
 
     #[test]
