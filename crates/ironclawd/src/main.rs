@@ -4854,7 +4854,8 @@ __________
 
     #[test]
     fn agent_context_exposes_skills_and_mcp_routes() {
-        let agents_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/agents");
+        let agents_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/agents");
         let registry = farm::FarmRegistry::load_dir(&agents_dir).unwrap();
         let context = agent_organization_context(&registry, "cfo");
         assert!(context.contains("`prepare_forecast`"));

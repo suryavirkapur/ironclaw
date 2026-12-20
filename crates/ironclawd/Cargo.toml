@@ -19,7 +19,7 @@ nix = { version = "*", features = ["signal"] }
 prost = "*"
 reqwest = { version = "*", default-features = false, features = ["json", "multipart", "rustls-tls"] }
 rig-core = "0.33"
-rusqlite = { version = "*", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "*", features = ["derive"] }
 serde_json = "*"
 tokio = { version = "*", features = [
@@ -39,10 +39,10 @@ hex = "*"
 sha2 = "*"
 base64 = "*"
 async-trait = "*"
-whatsapp-rust = "0.2"
-wacore = "0.2"
-waproto = "0.2"
-wacore-binary = "0.2"
+whatsapp-rust = "0.9"
+wacore = "0.9"
+waproto = "0.9"
+wacore-binary = "0.9"
 qr2term = "0.3"
 log = "0.4"
 channels = { path = "../channels" }
