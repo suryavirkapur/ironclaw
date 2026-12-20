@@ -132,18 +132,39 @@ pub async fn start_whatsapp_bot(
     };
 
     let qr_file_cleanup = qr_file.clone();
-    let mut bot = Bot::builder()
+    let code_file = qr_file.with_file_name("pairing-code.txt");
+    let code_file_cleanup = code_file.clone();
+    let mut builder = Bot::builder()
         .with_backend(backend)
         .with_transport_factory(whatsapp_rust::transport::TokioWebSocketTransportFactory::new())
-        .with_http_client(whatsapp_rust::transport::UreqHttpClient::new())
+        .with_http_client(whatsapp_rust::transport::UreqHttpClient::new());
+    if let Some(phone_number) = resolve_pair_phone_number(config) {
+        tracing::info!("whatsapp: requesting a phone-number pairing code");
+        builder = builder.with_pair_code(whatsapp_rust::pair_code::PairCodeOptions {
+            phone_number,
+            ..Default::default()
+        });
+    }
+    let mut bot = builder
         .on_event(move |event, client| {
             let tx = event_tx.clone();
             let auth_tx = auth_event_tx.clone();
             let filter_config = filter_config.clone();
             let qr_file = qr_file.clone();
+            let code_file = code_file.clone();
             let transcriber = event_transcriber.clone();
             async move {
                 match event {
+                    Event::PairingCode { code, timeout } => {
+                        let _ = auth_tx.send(AuthState::QrShown);
+                        write_private_file(&code_file, &code);
+                        tracing::info!(
+                            "whatsapp: pairing code {} (valid ~{}s). On your phone: WhatsApp > \
+                             Linked devices > Link a device > Link with phone number instead",
+                            format_pairing_code(&code),
+                            timeout.as_secs()
+                        );
+                    }
                     Event::PairingQrCode { code, .. } => {
                         let _ = auth_tx.send(AuthState::QrShown);
                         tracing::info!(
@@ -162,6 +183,7 @@ pub async fn start_whatsapp_bot(
                     Event::PairSuccess(ref pair_success) => {
                         let _ = auth_tx.send(AuthState::Paired);
                         let _ = std::fs::remove_file(&qr_file);
+                        let _ = std::fs::remove_file(&code_file);
                         tracing::info!(
                             "whatsapp: paired successfully with {} ({})",
                             pair_success.id,
@@ -328,6 +350,7 @@ pub async fn start_whatsapp_bot(
         Ok(result) => result?,
         Err(_) => {
             let _ = std::fs::remove_file(&qr_file_cleanup);
+            let _ = std::fs::remove_file(&code_file_cleanup);
             return Err(IronclawError::new(format!(
                 "whatsapp qr login timed out after {} ms",
                 config.qr_timeout_ms
@@ -927,6 +950,29 @@ pub fn should_enable_whatsapp(config: &common::config::HostConfig) -> bool {
     config.whatsapp.enabled
 }
 
+/// Phone number for code pairing, digits only. `WHATSAPP_PAIR_PHONE` wins over
+/// `whatsapp.pair_phone_number`; anything shorter than 8 digits is ignored.
+fn resolve_pair_phone_number(config: &HostWhatsAppConfig) -> Option<String> {
+    let raw = std::env::var("WHATSAPP_PAIR_PHONE")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| config.pair_phone_number.clone())?;
+    let digits = raw.chars().filter(char::is_ascii_digit).collect::<String>();
+    if digits.len() < 8 {
+        tracing::warn!("whatsapp pair phone number ignored: too short");
+        return None;
+    }
+    Some(digits)
+}
+
+fn format_pairing_code(code: &str) -> String {
+    if code.len() == 8 && code.is_ascii() {
+        format!("{}-{}", &code[..4], &code[4..])
+    } else {
+        code.to_string()
+    }
+}
+
 fn resolve_session_dir(config: &HostWhatsAppConfig) -> PathBuf {
     if let Ok(value) = std::env::var("WHATSAPP_SESSION_PATH") {
         if !value.trim().is_empty() {
@@ -1322,6 +1368,25 @@ fn user_error_detail(err: &IronclawError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_phone_number_is_digits_only_and_formats_code() {
+        let config = HostWhatsAppConfig {
+            pair_phone_number: Some("+91 98765-43210".to_string()),
+            ..Default::default()
+        };
+        std::env::remove_var("WHATSAPP_PAIR_PHONE");
+        assert_eq!(
+            resolve_pair_phone_number(&config).as_deref(),
+            Some("919876543210")
+        );
+        let short = HostWhatsAppConfig {
+            pair_phone_number: Some("12345".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_pair_phone_number(&short), None);
+        assert_eq!(format_pairing_code("ABCD1234"), "ABCD-1234");
+    }
 
     fn info(chat: &str, sender: &str, is_from_me: bool, is_group: bool) -> MessageInfo {
         let mut info = MessageInfo::default();

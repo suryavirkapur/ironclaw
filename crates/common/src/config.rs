@@ -223,6 +223,11 @@ pub struct HostWhatsAppConfig {
     pub allowlist: Vec<String>,
     #[serde(default = "default_whatsapp_self_chat")]
     pub self_chat_enabled: bool,
+    /// Link by phone number instead of QR: WhatsApp sends an 8-character code
+    /// to enter under Linked devices > Link with phone number. Digits with
+    /// country code. `WHATSAPP_PAIR_PHONE` overrides it.
+    #[serde(default)]
+    pub pair_phone_number: Option<String>,
     #[serde(default)]
     pub phone_number_id: Option<String>,
     #[serde(default = "default_whatsapp_graph_api_version")]
@@ -330,6 +335,7 @@ impl Default for HostWhatsAppConfig {
             qr_timeout_ms: default_whatsapp_qr_timeout_ms(),
             allowlist: vec![],
             self_chat_enabled: default_whatsapp_self_chat(),
+            pair_phone_number: None,
             groups: vec![],
             require_mention: default_whatsapp_require_mention(),
             max_media_bytes: default_whatsapp_max_media_bytes(),
