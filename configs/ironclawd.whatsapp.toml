@@ -61,3 +61,23 @@ auth_method = "md5"
 qr_timeout_ms = 600000
 self_chat_enabled = true
 allowlist = []
+# Optional group JIDs such as "120363000000000000@g.us". With the default
+# require_mention, the bot answers in those groups only when it is mentioned
+# or when a message replies to one of the bot's messages. Messages admitted from a
+# group are acted on with the linked owner's agent privileges, so only allow trusted groups.
+groups = []
+require_mention = true
+# Maximum WhatsApp media payload in bytes (default 8 MiB). Lower values reject
+# larger inbound and outbound media. Guest-side file analysis also has an 8 MiB ceiling.
+max_media_bytes = 8388608
+
+# Optional voice-note transcription through an OpenAI-compatible
+# /audio/transcriptions endpoint. Leave base_url empty to pass audio files
+# through to the guest with an explanatory note instead.
+[whatsapp.transcription]
+base_url = ""
+model = "whisper-1"
+# The API key is read from this environment variable; it is never written to the config.
+api_key_env = "OPENAI_API_KEY"
+# Example for OpenAI:
+# base_url = "https://api.openai.com/v1"

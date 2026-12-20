@@ -4,7 +4,6 @@ use super::{
     Runtime,
 };
 use base64::Engine as _;
-use chrono::Timelike;
 use common::proto::ironclaw::{
     agent_control, message_envelope, AgentControl, AgentTaskRequest, AuthChallenge,
     MessageEnvelope, UploadedFile, UserMessage,
@@ -55,6 +54,23 @@ async fn imported_artifact_is_hash_verified_and_written_to_private_workspace() {
 }
 
 #[test]
+fn explicit_brain_root_is_used_and_mnt_brain_paths_are_remapped() {
+    let root = std::env::temp_dir().join(format!(
+        "irowclaw-explicit-brain-root-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let runtime = Runtime::load_with_brain_root(&root.join("missing.toml"), root.clone())
+        .expect("load runtime with explicit brain root");
+    assert_eq!(
+        runtime.config.scheduler.jobs_path,
+        root.join("cron/jobs.toml")
+    );
+    assert!(root.join("db/ironclaw.db").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn future_intent_is_not_a_terminal_delegated_task_answer() {
     assert!(is_progress_only_answer(
         "I'll coordinate the team and start with the backend."
@@ -85,6 +101,8 @@ fn publish_artifact_supports_cpp_source_documents() {
     assert_eq!(artifact_mime_type("README.md"), Some("text/plain"));
     assert_eq!(artifact_mime_type("chapter.tex"), Some("application/x-tex"));
     assert_eq!(artifact_mime_type("archive.zip"), Some("application/zip"));
+    assert_eq!(artifact_mime_type("clip.mp4"), Some("video/mp4"));
+    assert_eq!(artifact_mime_type("voice.ogg"), Some("audio/ogg"));
     assert_eq!(artifact_mime_type("secret.bin"), None);
 }
 
@@ -448,14 +466,9 @@ async fn scheduler_trigger_wakes_and_runs_job_on_host_request() {
     std::fs::create_dir_all(root.join("config")).expect("create config dir");
     std::fs::create_dir_all(root.join("cron")).expect("create cron dir");
 
-    let now = chrono::Utc::now();
     std::fs::write(
         root.join("cron").join("jobs.toml"),
-        format!(
-            "jobs = [{{ id = 'cron1', schedule = '{} {} * * *', task = 'echo scheduled' }}]\n",
-            now.minute(),
-            now.hour()
-        ),
+        "jobs = [{ id = 'cron1', schedule = '* * * * *', task = 'echo scheduled' }]\n",
     )
     .expect("write jobs");
     std::fs::write(

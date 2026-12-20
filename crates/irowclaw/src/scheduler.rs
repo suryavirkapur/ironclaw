@@ -80,11 +80,20 @@ pub async fn run_job(
     let conn = open_scheduler_db(&paths.db_path)?;
     initialize_scheduler_schema(&conn)?;
     let schedule = CronSchedule::parse(&job.schedule)?;
+    let prior_state = load_state(&conn, &job.id)?;
+    let anchor = prior_state
+        .last_run_ms
+        .unwrap_or(now_ms.saturating_sub(LOOKBACK_MS));
+    let due_ms = next_occurrence_ms(&schedule, anchor.saturating_sub(1))?;
+    let running_occurrence_ms = prior_state
+        .next_run_ms
+        .filter(|next_run| *next_run == due_ms)
+        .unwrap_or(due_ms);
     upsert_state(
         &conn,
         job,
-        load_state(&conn, &job.id)?.last_run_ms,
-        Some(next_occurrence_ms(&schedule, now_ms.saturating_sub(1))?),
+        prior_state.last_run_ms,
+        Some(running_occurrence_ms),
         "running",
         None,
         now_ms,
@@ -194,6 +203,7 @@ pub fn initialize_scheduler_schema(conn: &Connection) -> Result<(), IrowclawErro
 
 #[derive(Debug)]
 struct SchedulerStateRow {
+    schedule: Option<String>,
     last_run_ms: Option<i64>,
     next_run_ms: Option<i64>,
     status: Option<String>,
@@ -209,7 +219,16 @@ async fn process_job(db_path: &Path, job: &JobDefinition) -> Result<bool, Irowcl
     let anchor = state
         .last_run_ms
         .unwrap_or(now_ms.saturating_sub(LOOKBACK_MS));
-    let due_ms = next_occurrence_ms(&schedule, anchor.saturating_sub(1))?;
+    let computed_due_ms = next_occurrence_ms(&schedule, anchor.saturating_sub(1))?;
+    let due_ms = if state.schedule.as_deref() == Some(job.schedule.as_str()) {
+        state.next_run_ms.unwrap_or(computed_due_ms)
+    } else {
+        computed_due_ms
+    };
+
+    if matches!(state.status.as_deref(), Some("triggered" | "running")) {
+        return Ok(false);
+    }
 
     if now_ms < due_ms {
         upsert_state(
@@ -221,10 +240,6 @@ async fn process_job(db_path: &Path, job: &JobDefinition) -> Result<bool, Irowcl
             None,
             now_ms,
         )?;
-        return Ok(false);
-    }
-
-    if state.status.as_deref() == Some("triggered") && state.next_run_ms == Some(due_ms) {
         return Ok(false);
     }
 
@@ -240,11 +255,27 @@ async fn process_job(db_path: &Path, job: &JobDefinition) -> Result<bool, Irowcl
     Ok(true)
 }
 
+/// Requeue jobs whose trigger or execution was interrupted by a guest-runtime restart.
+/// The scheduler is single-instance for a guest, so rows still in either state when the
+/// runtime starts cannot belong to a live execution in this process.
+pub fn recover_interrupted_jobs(db_path: &Path) -> Result<usize, IrowclawError> {
+    let conn = open_scheduler_db(db_path)?;
+    initialize_scheduler_schema(&conn)?;
+    conn.execute(
+        "update scheduler_state
+         set status = 'scheduled', updated_at_ms = ?1
+         where status in ('triggered', 'running')",
+        params![now_ms_i64()?],
+    )
+    .map_err(|err| IrowclawError::new(format!("scheduler recovery failed: {err}")))
+}
+
 #[derive(Clone, Debug)]
 pub struct ScheduledJobOutcome {
     pub ok: bool,
     pub log_ref: String,
     pub stdout: String,
+    pub stderr: String,
 }
 
 async fn execute_job(
@@ -266,6 +297,7 @@ async fn execute_job(
         ok,
         log_ref,
         stdout,
+        stderr,
     })
 }
 
@@ -318,7 +350,7 @@ fn append_job_result_log(
 
 fn load_state(conn: &Connection, job_id: &str) -> Result<SchedulerStateRow, IrowclawError> {
     let mut stmt = conn
-        .prepare("select last_run_ms, next_run_ms, status from scheduler_state where job_id = ?1")
+        .prepare("select schedule, last_run_ms, next_run_ms, status from scheduler_state where job_id = ?1")
         .map_err(|err| IrowclawError::new(format!("scheduler state prepare failed: {err}")))?;
     let mut rows = stmt
         .query(params![job_id])
@@ -328,18 +360,22 @@ fn load_state(conn: &Connection, job_id: &str) -> Result<SchedulerStateRow, Irow
         .map_err(|err| IrowclawError::new(format!("scheduler state row failed: {err}")))?
     {
         Ok(SchedulerStateRow {
-            last_run_ms: row.get(0).map_err(|err| {
+            schedule: row.get(0).map_err(|err| {
                 IrowclawError::new(format!("scheduler state parse failed: {err}"))
             })?,
-            next_run_ms: row.get(1).map_err(|err| {
+            last_run_ms: row.get(1).map_err(|err| {
                 IrowclawError::new(format!("scheduler state parse failed: {err}"))
             })?,
-            status: row.get(2).map_err(|err| {
+            next_run_ms: row.get(2).map_err(|err| {
+                IrowclawError::new(format!("scheduler state parse failed: {err}"))
+            })?,
+            status: row.get(3).map_err(|err| {
                 IrowclawError::new(format!("scheduler state parse failed: {err}"))
             })?,
         })
     } else {
         Ok(SchedulerStateRow {
+            schedule: None,
             last_run_ms: None,
             next_run_ms: None,
             status: None,

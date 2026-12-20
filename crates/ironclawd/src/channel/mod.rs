@@ -1,0 +1,1583 @@
+pub(crate) mod session;
+pub(crate) mod telegram;
+pub(crate) mod whatsapp;
+
+pub(crate) use session::{channel_transcript_path, split_channel_chunks, Session};
+
+use crate::llm_client::ConversationMessage;
+use crate::{
+    allowed_tools_for_agent, execute_and_respond_host_tool, execute_memory_command,
+    handle_guest_job_trigger, is_transport_failure, maybe_summarize_session, now_ms,
+    open_memory_db, parse_memory_command, run_host_turn, send_agent_control,
+    validate_inbound_upload_within, AppState, IronclawError, RuntimeExecutionMode,
+};
+use common::proto::ironclaw::{agent_control, message_envelope, MessageEnvelope, UploadedFile};
+use std::collections::HashMap;
+use tokio::sync::watch;
+
+const CHANNEL_RETRY_MAX_ATTEMPTS: usize = 2;
+const BACKGROUND_EVENT_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5);
+const TYPING_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(8);
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReplyReference {
+    pub message_id: String,
+    pub sender_id: String,
+    pub conversation_id: String,
+    pub quoted_text: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct IncomingMessage {
+    pub sender_id: String,
+    pub conversation_id: String,
+    pub text: String,
+    pub timestamp_ms: u64,
+    pub upload: Option<UploadedFile>,
+    /// Compact context from a message this inbound message itself replied to.
+    /// It is forwarded to the agent without changing command parsing semantics.
+    pub reply_context: Option<String>,
+    pub reply: Option<ReplyReference>,
+}
+
+#[async_trait::async_trait]
+pub(crate) trait Channel: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    fn max_message_len(&self) -> usize {
+        4096
+    }
+
+    fn max_upload_bytes(&self) -> u64 {
+        crate::MAX_INBOUND_FILE_BYTES as u64
+    }
+
+    async fn recv(&mut self) -> Option<IncomingMessage>;
+
+    async fn send_text(
+        &self,
+        conversation_id: &str,
+        text: &str,
+        reply: Option<&ReplyReference>,
+    ) -> Result<(), IronclawError>;
+
+    async fn send_artifact(
+        &self,
+        conversation_id: &str,
+        artifact: &common::proto::ironclaw::Artifact,
+        reply: Option<&ReplyReference>,
+    ) -> Result<(), IronclawError> {
+        let _ = reply;
+        self.send_text(
+            conversation_id,
+            &format!(
+                "generated artifact {} (attachments are not supported on this channel yet)",
+                artifact.filename
+            ),
+            None,
+        )
+        .await
+    }
+
+    fn is_allowed(&self, sender_id: &str) -> bool;
+
+    fn transcript_file_name(&self) -> &'static str {
+        "channel.transcript.json"
+    }
+
+    fn session_id(&self, conversation_id: &str, user_id: &str) -> String {
+        format!("{}-{}-{}", self.name(), conversation_id, user_id)
+    }
+
+    /// Runtime/workspace isolation key for this conversation. The historical
+    /// default is the agent id; channels with multiple concurrent conversations
+    /// can override this so starting one conversation does not replace another's VM.
+    fn runtime_id(&self, _conversation_id: &str, user_id: &str, _session_id: &str) -> String {
+        user_id.to_string()
+    }
+
+    fn initial_user_id(&self, _state: &AppState) -> String {
+        "owner".to_string()
+    }
+
+    async fn seed_conversation_ids(&self, _state: &AppState) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn runtime_banner(&self, _local_guest: bool) -> Option<&'static str> {
+        None
+    }
+
+    fn legacy_transcript_path(
+        &self,
+        _users_root: &std::path::Path,
+        _conversation_id: &str,
+        _user_id: &str,
+    ) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    async fn handle_command(
+        &self,
+        _state: &AppState,
+        _session: &mut Session,
+        _text: &str,
+    ) -> Result<Option<String>, IronclawError> {
+        Ok(None)
+    }
+
+    async fn set_typing(&self, _conversation_id: &str, _active: bool) -> Result<(), IronclawError> {
+        Ok(())
+    }
+
+    async fn on_message_received(&self, _message: &IncomingMessage) -> Result<(), IronclawError> {
+        Ok(())
+    }
+
+    fn error_message(&self, err: &IronclawError) -> String {
+        let raw = err.to_string();
+        let detail = raw.strip_prefix("ironclawd error: ").unwrap_or(&raw).trim();
+        if detail.is_empty() {
+            "request failed".to_string()
+        } else {
+            format!("request failed: {detail}")
+        }
+    }
+}
+
+fn channel_guest_transport_supported(state: &AppState) -> bool {
+    state.execution_mode != RuntimeExecutionMode::HostOnly && !state.local_guest
+}
+
+pub(crate) async fn run_channel_loop<C>(
+    state: AppState,
+    mut channel: C,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), IronclawError>
+where
+    C: Channel,
+{
+    if let Err(err) = crate::ensure_channel_allowed(&state, channel.name()) {
+        tracing::warn!(
+            "{} channel disabled by security policy: {err}",
+            channel.name()
+        );
+        return Ok(());
+    }
+
+    let mut sessions = HashMap::<String, Session>::new();
+    for conversation_id in channel.seed_conversation_ids(&state).await {
+        let mut session = match load_channel_session(&state, &channel, &conversation_id) {
+            Ok(session) => session,
+            Err(err) => {
+                tracing::error!(
+                    "{} session restore failed for {}: {err}",
+                    channel.name(),
+                    conversation_id
+                );
+                continue;
+            }
+        };
+        if channel_guest_transport_supported(&state) {
+            match ensure_channel_session_transport(&state, channel.name(), &mut session).await {
+                Ok(()) => tracing::info!(
+                    "{} Firecracker session is ready for {}",
+                    channel.name(),
+                    conversation_id
+                ),
+                Err(err) => tracing::warn!(
+                    "{} Firecracker session startup failed for {}; will retry on message: {err}",
+                    channel.name(),
+                    conversation_id
+                ),
+            }
+        }
+        sessions.insert(conversation_id, session);
+    }
+
+    let mut background_tick = tokio::time::interval(std::time::Duration::from_millis(500));
+    background_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            maybe_message = channel.recv() => {
+                let Some(incoming) = maybe_message else {
+                    break;
+                };
+                if !channel.is_allowed(&incoming.sender_id) {
+                    tracing::warn!(
+                        "{} message denied from {}",
+                        channel.name(),
+                        incoming.sender_id
+                    );
+                    continue;
+                }
+                if incoming.text.trim().is_empty() && incoming.upload.is_none() {
+                    continue;
+                }
+                if !sessions.contains_key(&incoming.conversation_id) {
+                    match load_channel_session(&state, &channel, &incoming.conversation_id) {
+                        Ok(session) => {
+                            sessions.insert(incoming.conversation_id.clone(), session);
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                "{} session load failed for {}: {err}",
+                                channel.name(),
+                                incoming.conversation_id
+                            );
+                            continue;
+                        }
+                    }
+                }
+                let Some(session) = sessions.get_mut(&incoming.conversation_id) else {
+                    continue;
+                };
+                if let Some(upload) = incoming.upload.as_ref() {
+                    if let Err(err) = validate_inbound_upload_within(upload, channel.max_upload_bytes()) {
+                        tracing::warn!("{} inbound upload rejected: {err}", channel.name());
+                        let _ = channel
+                            .send_text(&incoming.conversation_id, &err.to_string(), incoming.reply.as_ref())
+                            .await;
+                        continue;
+                    }
+                }
+                let request_cost = incoming
+                    .upload
+                    .as_ref()
+                    .map_or(0, |file| file.data.len() as u64);
+                if let Err(err) = crate::enforce_rate_limit(
+                    &state,
+                    &session.user_id,
+                    channel.name(),
+                    request_cost,
+                ) {
+                    tracing::warn!(
+                        "rate limit hit user_id={} channel={} err={}",
+                        session.user_id,
+                        channel.name(),
+                        err
+                    );
+                    let _ = channel
+                        .send_text(&session.conversation_id, "429 too many requests", incoming.reply.as_ref())
+                        .await;
+                    continue;
+                }
+                tracing::debug!(
+                    "channel route source={} sender={} user_id={} session_id={} event=ingress",
+                    channel.name(),
+                    incoming.sender_id,
+                    session.user_id,
+                    session.session_id
+                );
+                if let Err(err) = channel.on_message_received(&incoming).await {
+                    tracing::debug!("{} receipt/presence update failed: {err}", channel.name());
+                }
+                if let Err(err) = handle_incoming_with_typing(&state, &channel, session, &incoming).await {
+                    tracing::error!("{} message handling failed: {err}", channel.name());
+                    let user_message = channel.error_message(&err);
+                    let _ = session.append_assistant_message(&user_message, now_ms().unwrap_or(0));
+                    let _ = channel
+                        .send_text(&session.conversation_id, &user_message, incoming.reply.as_ref())
+                        .await;
+                }
+            }
+            _ = background_tick.tick() => {
+                if let Err(err) = drain_channel_background_events(&channel, &state, &mut sessions).await {
+                    tracing::warn!("{} background event drain failed: {err}", channel.name());
+                }
+                if let Err(err) = enforce_channel_idle_timeouts(&state, channel.name(), &mut sessions).await {
+                    tracing::warn!("{} idle timeout check failed: {err}", channel.name());
+                }
+            }
+            changed = shutdown.changed() => {
+                if changed.is_ok() && *shutdown.borrow() {
+                    tracing::info!("{}: shutdown signal received", channel.name());
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn load_channel_session<C: Channel>(
+    state: &AppState,
+    channel: &C,
+    conversation_id: &str,
+) -> Result<Session, IronclawError> {
+    let user_id = channel.initial_user_id(state);
+    let session_id = channel.session_id(conversation_id, &user_id);
+    let runtime_id = channel.runtime_id(conversation_id, &user_id, &session_id);
+    let transcript_path = channel_transcript_path(
+        &state.host_config.storage.users_root,
+        &session_id,
+        channel.transcript_file_name(),
+    );
+    let mut session = Session::load(
+        conversation_id,
+        &user_id,
+        &session_id,
+        &runtime_id,
+        transcript_path,
+    )?;
+    if !session.transcript_path.exists() {
+        if let Some(legacy_path) = channel.legacy_transcript_path(
+            &state.host_config.storage.users_root,
+            conversation_id,
+            &user_id,
+        ) {
+            if legacy_path.exists() && legacy_path != session.transcript_path {
+                session.transcript = session::load_channel_transcript(&legacy_path)?;
+                session::save_channel_transcript(&session.transcript_path, &session.transcript)?;
+                tracing::info!(
+                    "{} migrated legacy transcript {} to {}",
+                    channel.name(),
+                    legacy_path.display(),
+                    session.transcript_path.display()
+                );
+            }
+        }
+    }
+    Ok(session)
+}
+
+fn incoming_user_text(incoming: &IncomingMessage) -> String {
+    if !incoming.text.trim().is_empty() {
+        return incoming.text.clone();
+    }
+    incoming
+        .upload
+        .as_ref()
+        .map(|upload| upload.prompt.clone())
+        .unwrap_or_default()
+}
+
+fn with_reply_context(text: &str, context: Option<&str>) -> String {
+    match context.filter(|context| !context.trim().is_empty()) {
+        Some(context) if text.trim().is_empty() => context.to_string(),
+        Some(context) => format!("{context}\n\n{text}"),
+        None => text.to_string(),
+    }
+}
+
+fn incoming_agent_text(incoming: &IncomingMessage) -> String {
+    with_reply_context(
+        &incoming_user_text(incoming),
+        incoming.reply_context.as_deref(),
+    )
+}
+
+fn incoming_upload_for_agent(incoming: &IncomingMessage) -> Option<UploadedFile> {
+    let mut upload = incoming.upload.clone()?;
+    upload.prompt = with_reply_context(&upload.prompt, incoming.reply_context.as_deref());
+    Some(upload)
+}
+
+async fn handle_incoming_with_typing<C: Channel>(
+    state: &AppState,
+    channel: &C,
+    session: &mut Session,
+    incoming: &IncomingMessage,
+) -> Result<(), IronclawError> {
+    if let Err(err) = channel.set_typing(&incoming.conversation_id, true).await {
+        tracing::debug!("{} typing presence failed: {err}", channel.name());
+    }
+    let mut handler = Box::pin(handle_channel_text(state, channel, session, incoming));
+    let mut typing_tick = tokio::time::interval(TYPING_REFRESH_INTERVAL);
+    typing_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    typing_tick.tick().await;
+    let result = loop {
+        tokio::select! {
+            result = &mut handler => break result,
+            _ = typing_tick.tick() => {
+                if let Err(err) = channel.set_typing(&incoming.conversation_id, true).await {
+                    tracing::debug!("{} typing refresh failed: {err}", channel.name());
+                }
+            }
+        }
+    };
+    if let Err(err) = channel.set_typing(&incoming.conversation_id, false).await {
+        tracing::debug!("{} typing stop failed: {err}", channel.name());
+    }
+    result
+}
+
+async fn handle_channel_text<C: Channel>(
+    state: &AppState,
+    channel: &C,
+    session: &mut Session,
+    incoming: &IncomingMessage,
+) -> Result<(), IronclawError> {
+    if let Some(output) = channel
+        .handle_command(state, session, &incoming.text)
+        .await?
+    {
+        send_channel_text(
+            channel,
+            &session.conversation_id,
+            &output,
+            incoming.reply.as_ref(),
+        )
+        .await?;
+        session.append_assistant_message(&output, now_ms().unwrap_or(0))?;
+        return Ok(());
+    }
+    if !session.runtime_banner_sent {
+        if let Some(banner) = channel.runtime_banner(state.local_guest) {
+            send_channel_text(
+                channel,
+                &session.conversation_id,
+                banner,
+                incoming.reply.as_ref(),
+            )
+            .await?;
+            session.append_assistant_message(banner, now_ms().unwrap_or(0))?;
+        }
+        session.runtime_banner_sent = true;
+    }
+
+    let history = session.transcript.prompt_history();
+    let now = now_ms().unwrap_or(0);
+    session.last_user_message_ms = now;
+    let message_timestamp = if incoming.timestamp_ms == 0 {
+        now
+    } else {
+        incoming.timestamp_ms
+    };
+    let user_text = incoming_agent_text(incoming);
+    session.append_user_message(&user_text, message_timestamp)?;
+
+    if let Err(err) = summarize_channel_session_memory(state, session) {
+        tracing::warn!("{} memory summarize failed: {err}", channel.name());
+    }
+
+    if let Some(command) = parse_memory_command(&incoming_user_text(incoming)) {
+        let output = execute_memory_command(state, &session.user_id, &session.session_id, command)?;
+        send_channel_text(
+            channel,
+            &session.conversation_id,
+            &output,
+            incoming.reply.as_ref(),
+        )
+        .await?;
+        session.append_assistant_message(&output, now_ms().unwrap_or(0))?;
+        return Ok(());
+    }
+
+    let mut attempt = 0usize;
+    let mut last_error = IronclawError::new("channel request failed");
+    while attempt < CHANNEL_RETRY_MAX_ATTEMPTS {
+        match handle_channel_text_once(state, channel, session, incoming, &history).await {
+            Ok(assistant_text) => {
+                session.append_assistant_message(&assistant_text, now_ms().unwrap_or(0))?;
+                session.transport_failures = 0;
+                return Ok(());
+            }
+            Err(err) => {
+                if !is_transport_failure(&err) || attempt + 1 >= CHANNEL_RETRY_MAX_ATTEMPTS {
+                    return Err(err);
+                }
+                last_error = err;
+                session.transport_failures = session.transport_failures.saturating_add(1);
+                session.transport = None;
+                session.guest_sleeping = false;
+                let _ = state.vm_manager.stop_vm(&session.runtime_id).await;
+                let delay = session.transport_backoff();
+                tracing::warn!(
+                    "{} transport restart user_id={} backoff_ms={}",
+                    channel.name(),
+                    session.user_id,
+                    delay.as_millis()
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+        attempt = attempt.saturating_add(1);
+    }
+
+    Err(last_error)
+}
+
+async fn handle_channel_text_once<C: Channel>(
+    state: &AppState,
+    channel: &C,
+    session: &mut Session,
+    incoming: &IncomingMessage,
+    history: &[ConversationMessage],
+) -> Result<String, IronclawError> {
+    if let Some(message) = channel_firecracker_requirement_error(
+        state.execution_mode,
+        state.local_guest,
+        channel.name(),
+    ) {
+        send_channel_text(
+            channel,
+            &session.conversation_id,
+            &message,
+            incoming.reply.as_ref(),
+        )
+        .await?;
+        return Ok(message);
+    }
+
+    let host_allowed_tools = allowed_tools_for_agent(state, &session.user_id);
+    if state.execution_mode == RuntimeExecutionMode::HostOnly {
+        if incoming.upload.is_some() {
+            return Err(IronclawError::new(
+                "file analysis requires a Firecracker guest",
+            ));
+        }
+        let output = run_host_turn(
+            state,
+            &session.user_id,
+            &host_allowed_tools,
+            &incoming_agent_text(incoming),
+            Some(history),
+        )
+        .await?;
+        send_channel_text(
+            channel,
+            &session.conversation_id,
+            &output,
+            incoming.reply.as_ref(),
+        )
+        .await?;
+        return Ok(output);
+    }
+
+    ensure_channel_session_transport(state, channel.name(), session).await?;
+    let payload = incoming_upload_for_agent(incoming).map_or_else(
+        || {
+            message_envelope::Payload::UserMessage(common::proto::ironclaw::UserMessage {
+                text: incoming_agent_text(incoming),
+            })
+        },
+        message_envelope::Payload::UploadedFile,
+    );
+    run_channel_guest_turn(
+        state,
+        channel,
+        session,
+        payload,
+        history,
+        incoming.reply.as_ref(),
+    )
+    .await
+}
+
+pub(crate) async fn ensure_channel_session_transport(
+    state: &AppState,
+    source: &str,
+    session: &mut Session,
+) -> Result<(), IronclawError> {
+    if session.transport.is_some() {
+        return Ok(());
+    }
+    session.transport = Some(
+        crate::create_channel_session_transport(
+            state,
+            source,
+            &session.user_id,
+            &session.session_id,
+            &session.runtime_id,
+        )
+        .await?,
+    );
+    session.guest_sleeping = false;
+    Ok(())
+}
+
+pub(crate) async fn send_channel_text<C: Channel + ?Sized>(
+    channel: &C,
+    conversation_id: &str,
+    text: &str,
+    reply: Option<&ReplyReference>,
+) -> Result<(), IronclawError> {
+    let normalized = if text.trim().is_empty() { " " } else { text };
+    for chunk in split_channel_chunks(normalized, channel.max_message_len()) {
+        channel.send_text(conversation_id, &chunk, reply).await?;
+    }
+    Ok(())
+}
+
+async fn run_channel_guest_turn<C: Channel + ?Sized>(
+    state: &AppState,
+    channel: &C,
+    session: &mut Session,
+    payload: message_envelope::Payload,
+    history: &[ConversationMessage],
+    reply: Option<&ReplyReference>,
+) -> Result<String, IronclawError> {
+    let transport = session
+        .transport
+        .as_mut()
+        .ok_or_else(|| IronclawError::new("missing channel session transport"))?;
+    if session.guest_sleeping {
+        tracing::debug!(
+            "channel route source={} user_id={} session_id={} action=wake reason=user_message",
+            channel.name(),
+            session.user_id,
+            session.session_id
+        );
+        send_agent_control(
+            transport.as_mut(),
+            &session.user_id,
+            &session.session_id,
+            session.msg_id,
+            agent_control::Command::Wake,
+            "user_message",
+        )
+        .await?;
+        session.msg_id = session.msg_id.saturating_add(1);
+        session.guest_sleeping = false;
+    }
+
+    transport
+        .send(MessageEnvelope {
+            user_id: session.user_id.clone(),
+            session_id: session.session_id.clone(),
+            msg_id: session.msg_id,
+            timestamp_ms: now_ms().unwrap_or(0),
+            cap_token: String::new(),
+            payload: Some(payload),
+        })
+        .await
+        .map_err(|err| IronclawError::new(format!("send to guest failed: {err}")))?;
+    session.msg_id = session.msg_id.saturating_add(1);
+
+    let allowed_tools = allowed_tools_for_agent(state, &session.user_id);
+    let mut output = String::new();
+    let mut pending_job_triggers = Vec::new();
+    loop {
+        let envelope = transport
+            .recv()
+            .await
+            .map_err(|err| IronclawError::new(format!("transport recv failed: {err}")))?
+            .ok_or_else(|| IronclawError::new("guest transport closed"))?;
+        match envelope.payload.clone() {
+            Some(message_envelope::Payload::JobTrigger(trigger)) => {
+                pending_job_triggers.push(trigger);
+            }
+            Some(message_envelope::Payload::AgentState(_)) => {}
+            Some(message_envelope::Payload::ToolCallRequest(request)) => {
+                execute_and_respond_host_tool(
+                    transport.as_mut(),
+                    state,
+                    &session.user_id,
+                    &session.session_id,
+                    &envelope,
+                    &request,
+                    &allowed_tools,
+                    Some(history),
+                    None,
+                )
+                .await?;
+            }
+            Some(message_envelope::Payload::Artifact(artifact)) => {
+                channel
+                    .send_artifact(&session.conversation_id, &artifact, reply)
+                    .await?;
+                output = if artifact.caption.trim().is_empty() {
+                    format!("sent artifact {}", artifact.filename)
+                } else {
+                    artifact.caption
+                };
+                break;
+            }
+            Some(message_envelope::Payload::StreamDelta(delta)) => {
+                if !delta.delta.is_empty() {
+                    send_channel_text(channel, &session.conversation_id, &delta.delta, reply)
+                        .await?;
+                    output.push_str(&delta.delta);
+                }
+                if delta.done {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if output.is_empty() {
+        send_channel_text(channel, &session.conversation_id, "done", reply).await?;
+        output.push_str("done");
+    }
+    let mut job_notifications = Vec::new();
+    for trigger in pending_job_triggers {
+        let notification = handle_guest_job_trigger(
+            transport.as_mut(),
+            &session.user_id,
+            &session.session_id,
+            &mut session.msg_id,
+            &mut session.guest_sleeping,
+            trigger,
+            channel.name(),
+        )
+        .await
+        .map_err(|err| IronclawError::new(format!("job trigger handling failed: {err}")))?;
+        if !notification.trim().is_empty() {
+            send_channel_text(
+                channel,
+                &session.conversation_id,
+                notification.trim(),
+                reply,
+            )
+            .await?;
+            job_notifications.push(notification.trim().to_string());
+        }
+    }
+    let mut transcript_output = output;
+    for notification in job_notifications {
+        if !transcript_output.is_empty() {
+            transcript_output.push_str("\n\n");
+        }
+        transcript_output.push_str(&notification);
+    }
+    Ok(transcript_output)
+}
+
+async fn drain_channel_background_events<C: Channel + ?Sized>(
+    channel: &C,
+    state: &AppState,
+    sessions: &mut HashMap<String, Session>,
+) -> Result<(), IronclawError> {
+    for session in sessions.values_mut() {
+        if channel_guest_transport_supported(state) && session.transport.is_none() {
+            maybe_restore_channel_transport(state, channel.name(), session).await;
+        }
+        if session.transport.is_none() {
+            continue;
+        }
+        if let Err(err) = drain_session_background_events(channel, state, session).await {
+            if !is_transport_failure(&err) {
+                tracing::warn!(
+                    "{} background event delivery failed user_id={} session_id={}: {err}",
+                    channel.name(),
+                    session.user_id,
+                    session.session_id
+                );
+                continue;
+            }
+            tracing::warn!(
+                "{} background transport reset user_id={} session_id={}: {err}",
+                channel.name(),
+                session.user_id,
+                session.session_id
+            );
+            session.transport = None;
+            session.guest_sleeping = false;
+            session.transport_failures = session.transport_failures.saturating_add(1);
+            let delay = session.transport_backoff();
+            session.next_transport_retry_ms = now_ms()
+                .unwrap_or(0)
+                .saturating_add(delay.as_millis() as u64);
+            let _ = state.vm_manager.stop_vm(&session.runtime_id).await;
+        }
+    }
+    Ok(())
+}
+
+async fn maybe_restore_channel_transport(state: &AppState, source: &str, session: &mut Session) {
+    let now = now_ms().unwrap_or(0);
+    if session.next_transport_retry_ms > now {
+        return;
+    }
+    match ensure_channel_session_transport(state, source, session).await {
+        Ok(()) if session.transport.is_some() => {
+            session.transport_failures = 0;
+            session.next_transport_retry_ms = 0;
+            tracing::info!(
+                "{} background transport restored user_id={} session_id={}",
+                source,
+                session.user_id,
+                session.session_id
+            );
+        }
+        Ok(()) => {
+            tracing::warn!(
+                "{} background transport restore produced no transport user_id={} session_id={}",
+                source,
+                session.user_id,
+                session.session_id
+            );
+            note_channel_transport_retry(session, now);
+        }
+        Err(err) => {
+            tracing::warn!(
+                "{} background transport restore failed user_id={} session_id={}: {err}",
+                source,
+                session.user_id,
+                session.session_id
+            );
+            note_channel_transport_retry(session, now);
+        }
+    }
+}
+
+fn note_channel_transport_retry(session: &mut Session, now: u64) {
+    session.transport_failures = session.transport_failures.saturating_add(1);
+    let delay = session.transport_backoff();
+    session.next_transport_retry_ms = now.saturating_add(delay.as_millis() as u64);
+}
+
+async fn drain_session_background_events<C: Channel + ?Sized>(
+    channel: &C,
+    state: &AppState,
+    session: &mut Session,
+) -> Result<(), IronclawError> {
+    let history = session.transcript.prompt_history();
+    let allowed_tools = allowed_tools_for_agent(state, &session.user_id);
+    loop {
+        let envelope = {
+            let transport = session
+                .transport
+                .as_mut()
+                .ok_or_else(|| IronclawError::new("missing channel session transport"))?;
+            match tokio::time::timeout(BACKGROUND_EVENT_POLL_TIMEOUT, transport.recv()).await {
+                Err(_) => break,
+                Ok(Ok(Some(envelope))) => envelope,
+                Ok(Ok(None)) => return Err(IronclawError::new("guest transport closed")),
+                Ok(Err(err)) => {
+                    return Err(IronclawError::new(format!(
+                        "{} background transport recv failed: {err}",
+                        channel.name()
+                    )))
+                }
+            }
+        };
+        match envelope.payload.clone() {
+            Some(message_envelope::Payload::JobTrigger(trigger)) => {
+                let notification = {
+                    let transport = session
+                        .transport
+                        .as_mut()
+                        .ok_or_else(|| IronclawError::new("missing channel session transport"))?;
+                    handle_guest_job_trigger(
+                        transport.as_mut(),
+                        &session.user_id,
+                        &session.session_id,
+                        &mut session.msg_id,
+                        &mut session.guest_sleeping,
+                        trigger,
+                        channel.name(),
+                    )
+                    .await?
+                };
+                if !notification.trim().is_empty() {
+                    send_channel_text(channel, &session.conversation_id, notification.trim(), None)
+                        .await?;
+                    session.append_assistant_message(notification.trim(), now_ms().unwrap_or(0))?;
+                }
+            }
+            Some(message_envelope::Payload::ToolCallRequest(request)) => {
+                let transport = session
+                    .transport
+                    .as_mut()
+                    .ok_or_else(|| IronclawError::new("missing channel session transport"))?;
+                execute_and_respond_host_tool(
+                    transport.as_mut(),
+                    state,
+                    &session.user_id,
+                    &session.session_id,
+                    &envelope,
+                    &request,
+                    &allowed_tools,
+                    Some(&history),
+                    None,
+                )
+                .await?;
+            }
+            Some(message_envelope::Payload::Artifact(artifact)) => {
+                channel
+                    .send_artifact(&session.conversation_id, &artifact, None)
+                    .await?;
+                let text = if artifact.caption.trim().is_empty() {
+                    format!("sent artifact {}", artifact.filename)
+                } else {
+                    artifact.caption
+                };
+                session.append_assistant_message(&text, now_ms().unwrap_or(0))?;
+            }
+            Some(message_envelope::Payload::StreamDelta(delta)) => {
+                if !delta.delta.is_empty() {
+                    send_channel_text(channel, &session.conversation_id, &delta.delta, None)
+                        .await?;
+                    session.append_assistant_message(&delta.delta, now_ms().unwrap_or(0))?;
+                }
+            }
+            Some(message_envelope::Payload::AgentState(_)) => {}
+            Some(other) => {
+                tracing::warn!(
+                    "{} ignored unexpected idle guest payload: {:?}",
+                    channel.name(),
+                    other
+                );
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+async fn enforce_channel_idle_timeouts(
+    state: &AppState,
+    source: &str,
+    sessions: &mut HashMap<String, Session>,
+) -> Result<(), IronclawError> {
+    if state.execution_mode == RuntimeExecutionMode::HostOnly {
+        return Ok(());
+    }
+    let timeout_ms = state
+        .host_config
+        .idle_timeout_minutes
+        .saturating_mul(60_000);
+    let now = now_ms()?;
+    for session in sessions.values_mut() {
+        if session.guest_sleeping || session.last_user_message_ms == 0 {
+            continue;
+        }
+        if now.saturating_sub(session.last_user_message_ms) < timeout_ms {
+            continue;
+        }
+        if let Some(transport) = session.transport.as_mut() {
+            tracing::debug!(
+                "channel route source={} user_id={} session_id={} action=sleep reason=idle_timeout",
+                source,
+                session.user_id,
+                session.session_id
+            );
+            send_agent_control(
+                transport.as_mut(),
+                &session.user_id,
+                &session.session_id,
+                session.msg_id,
+                agent_control::Command::Sleep,
+                "idle_timeout",
+            )
+            .await?;
+            session.msg_id = session.msg_id.saturating_add(1);
+            session.guest_sleeping = true;
+        }
+    }
+    Ok(())
+}
+
+fn summarize_channel_session_memory(
+    state: &AppState,
+    session: &Session,
+) -> Result<(), IronclawError> {
+    let conn = open_memory_db(state, &session.user_id)?;
+    let user_messages = session.transcript.user_messages();
+    let _ = maybe_summarize_session(
+        &conn,
+        &session.user_id,
+        &session.session_id,
+        &user_messages,
+        now_ms()?,
+    )
+    .map_err(|err| IronclawError::new(format!("memory summarize failed: {err}")))?;
+    Ok(())
+}
+
+pub(crate) fn channel_firecracker_requirement_error(
+    execution_mode: RuntimeExecutionMode,
+    local_guest: bool,
+    channel_name: &str,
+) -> Option<String> {
+    if local_guest && execution_mode != RuntimeExecutionMode::HostOnly {
+        let label = match channel_name {
+            "whatsapp" => "WhatsApp",
+            "telegram" => "Telegram",
+            other => other,
+        };
+        Some(format!("Firecracker required for {label} tool execution"))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AppState;
+    use common::transport::Transport;
+
+    struct MockChannel;
+
+    #[async_trait::async_trait]
+    impl Channel for MockChannel {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+
+        async fn recv(&mut self) -> Option<IncomingMessage> {
+            None
+        }
+
+        async fn send_text(
+            &self,
+            _conversation_id: &str,
+            _text: &str,
+            _reply: Option<&ReplyReference>,
+        ) -> Result<(), IronclawError> {
+            Ok(())
+        }
+
+        fn is_allowed(&self, sender_id: &str) -> bool {
+            sender_id == "owner"
+        }
+    }
+
+    #[test]
+    fn default_session_routing_uses_channel_conversation_and_user() {
+        let channel = MockChannel;
+        assert_eq!(
+            channel.session_id("conversation", "owner"),
+            "mock-conversation-owner"
+        );
+        assert!(channel.is_allowed("owner"));
+        assert!(!channel.is_allowed("stranger"));
+    }
+
+    #[test]
+    fn useful_error_includes_brief_reason() {
+        let channel = MockChannel;
+        let err = IronclawError::new("guest transport closed");
+        assert_eq!(
+            channel.error_message(&err),
+            "request failed: guest transport closed"
+        );
+    }
+
+    #[test]
+    fn firecracker_error_uses_channel_name() {
+        assert_eq!(
+            channel_firecracker_requirement_error(
+                RuntimeExecutionMode::GuestTools,
+                true,
+                "whatsapp"
+            )
+            .as_deref(),
+            Some("Firecracker required for WhatsApp tool execution")
+        );
+    }
+
+    type SentMessages = std::sync::Arc<std::sync::Mutex<Vec<(String, String, Option<String>)>>>;
+
+    #[derive(Clone, Default)]
+    struct RecordingChannel {
+        sent: SentMessages,
+        artifacts: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        typing: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+        legacy_transcript: Option<std::path::PathBuf>,
+    }
+
+    #[async_trait::async_trait]
+    impl Channel for RecordingChannel {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+
+        fn max_message_len(&self) -> usize {
+            10
+        }
+
+        async fn recv(&mut self) -> Option<IncomingMessage> {
+            None
+        }
+
+        async fn send_text(
+            &self,
+            conversation_id: &str,
+            text: &str,
+            reply: Option<&ReplyReference>,
+        ) -> Result<(), IronclawError> {
+            self.sent.lock().expect("sent lock").push((
+                conversation_id.to_string(),
+                text.to_string(),
+                reply.map(|reply| reply.message_id.clone()),
+            ));
+            Ok(())
+        }
+
+        async fn send_artifact(
+            &self,
+            conversation_id: &str,
+            artifact: &common::proto::ironclaw::Artifact,
+            _reply: Option<&ReplyReference>,
+        ) -> Result<(), IronclawError> {
+            self.artifacts
+                .lock()
+                .expect("artifacts lock")
+                .push((conversation_id.to_string(), artifact.filename.clone()));
+            Ok(())
+        }
+
+        fn legacy_transcript_path(
+            &self,
+            _users_root: &std::path::Path,
+            _conversation_id: &str,
+            _user_id: &str,
+        ) -> Option<std::path::PathBuf> {
+            self.legacy_transcript.clone()
+        }
+
+        async fn set_typing(
+            &self,
+            _conversation_id: &str,
+            active: bool,
+        ) -> Result<(), IronclawError> {
+            self.typing.lock().expect("typing lock").push(active);
+            Ok(())
+        }
+
+        fn is_allowed(&self, _sender_id: &str) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn send_channel_text_chunks_and_preserves_quote_reference() {
+        let channel = RecordingChannel::default();
+        let sent = channel.sent.clone();
+        let reply = ReplyReference {
+            message_id: "incoming-1".to_string(),
+            ..Default::default()
+        };
+        send_channel_text(&channel, "conversation", &"x".repeat(25), Some(&reply))
+            .await
+            .expect("send chunks");
+        let sent = sent.lock().expect("sent lock");
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0].1.chars().count(), 10);
+        assert_eq!(sent[1].1.chars().count(), 10);
+        assert_eq!(sent[2].1.chars().count(), 5);
+        assert!(sent
+            .iter()
+            .all(|(conversation, _, quoted)| conversation == "conversation"
+                && quoted.as_deref() == Some("incoming-1")));
+    }
+
+    #[test]
+    fn legacy_channel_transcript_is_migrated_to_new_session_path() {
+        std::env::set_var("OPENAI_API_KEY", "channel-test-api-key");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let users_root = temp.path().join("users");
+        let legacy_dir = temp.path().join("legacy-session");
+        std::fs::create_dir_all(&legacy_dir).expect("legacy dir");
+        let legacy_path = legacy_dir.join("channel.transcript.json");
+        std::fs::write(
+            &legacy_path,
+            r#"{"messages":[{"role":"user","text":"old context","timestamp_ms":1}]}"#,
+        )
+        .expect("write legacy transcript");
+        let mut config = common::config::HostConfig::default_for_local(users_root);
+        config.execution_mode = common::config::HostExecutionMode::HostOnly;
+        let state = crate::AppState::new(config).expect("app state");
+        let channel = RecordingChannel {
+            legacy_transcript: Some(legacy_path),
+            ..RecordingChannel::default()
+        };
+
+        let session = load_channel_session(&state, &channel, "conversation").expect("session");
+
+        assert_eq!(session.transcript.messages.len(), 1);
+        assert_eq!(session.transcript.messages[0].text, "old context");
+        assert!(session.transcript_path.exists());
+    }
+
+    #[test]
+    fn uncaptioned_media_uses_upload_prompt_as_user_text() {
+        let incoming = IncomingMessage {
+            sender_id: "owner".to_string(),
+            conversation_id: "conversation".to_string(),
+            text: String::new(),
+            timestamp_ms: 1,
+            upload: Some(UploadedFile {
+                filename: "report.pdf".to_string(),
+                mime_type: "application/pdf".to_string(),
+                data: b"pdf".to_vec(),
+                prompt: "Analyze this file and report the important findings.".to_string(),
+            }),
+            reply_context: Some("[Replying to an earlier WhatsApp message: hello]".to_string()),
+            reply: None,
+        };
+        assert_eq!(
+            incoming_user_text(&incoming),
+            "Analyze this file and report the important findings."
+        );
+        let agent_text = incoming_agent_text(&incoming);
+        assert!(agent_text.starts_with("[Replying to an earlier WhatsApp message: hello]"));
+        assert!(agent_text.ends_with("Analyze this file and report the important findings."));
+        let upload_prompt = incoming_upload_for_agent(&incoming).expect("upload").prompt;
+        assert!(upload_prompt.starts_with("[Replying to an earlier WhatsApp message: hello]"));
+        assert!(upload_prompt.ends_with("Analyze this file and report the important findings."));
+    }
+
+    #[tokio::test]
+    async fn idle_job_trigger_is_executed_and_forwarded_to_channel() {
+        std::env::set_var("OPENAI_API_KEY", "channel-test-api-key");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config = common::config::HostConfig::default_for_local(temp.path().join("users"));
+        config.execution_mode = common::config::HostExecutionMode::HostOnly;
+        let state = crate::AppState::new(config).expect("app state");
+        let (host, mut guest) = common::transport::LocalTransport::pair(16);
+        let mut session = Session::load(
+            "conversation",
+            "owner",
+            "mock-conversation-owner",
+            "owner",
+            temp.path().join("transcript.json"),
+        )
+        .expect("session");
+        session.transport = Some(Box::new(host));
+        let conversation_id = session.conversation_id.clone();
+        let mut sessions = HashMap::from([(conversation_id, session)]);
+
+        let guest_task = tokio::spawn(async move {
+            guest
+                .send(MessageEnvelope {
+                    user_id: "scheduler".to_string(),
+                    session_id: "scheduler".to_string(),
+                    msg_id: 0,
+                    timestamp_ms: 1,
+                    cap_token: String::new(),
+                    payload: Some(message_envelope::Payload::JobTrigger(
+                        common::proto::ironclaw::JobTrigger {
+                            job_id: "job-1".to_string(),
+                        },
+                    )),
+                })
+                .await
+                .expect("send trigger");
+            let run = guest.recv().await.expect("run recv").expect("run envelope");
+            let call_id = match run.payload {
+                Some(message_envelope::Payload::ToolCallRequest(request)) => {
+                    assert_eq!(request.tool, "run_scheduled_job");
+                    assert_eq!(request.input, "job-1");
+                    request.call_id
+                }
+                other => panic!("expected scheduled job request, got {other:?}"),
+            };
+            guest
+                .send(MessageEnvelope {
+                    user_id: "owner".to_string(),
+                    session_id: "mock-conversation-owner".to_string(),
+                    msg_id: 2,
+                    timestamp_ms: 2,
+                    cap_token: String::new(),
+                    payload: Some(message_envelope::Payload::ToolCallResponse(
+                        common::proto::ironclaw::ToolCallResponse {
+                            call_id,
+                            ok: true,
+                            output: "done".to_string(),
+                        },
+                    )),
+                })
+                .await
+                .expect("send job response");
+            let status = guest
+                .recv()
+                .await
+                .expect("status recv")
+                .expect("status envelope");
+            assert!(matches!(
+                status.payload,
+                Some(message_envelope::Payload::JobStatus(_))
+            ));
+        });
+
+        let channel = RecordingChannel::default();
+        let sent = channel.sent.clone();
+        drain_channel_background_events(&channel, &state, &mut sessions)
+            .await
+            .expect("drain background events");
+        guest_task.await.expect("guest task");
+        let sent = sent.lock().expect("sent lock");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "conversation");
+        assert_eq!(sent[0].1, "done");
+        let session = sessions.get("conversation").expect("session");
+        assert_eq!(
+            session
+                .transcript
+                .messages
+                .last()
+                .map(|message| message.text.as_str()),
+            Some("done")
+        );
+    }
+
+    #[tokio::test]
+    async fn midturn_job_trigger_waits_until_guest_turn_finishes() {
+        std::env::set_var("OPENAI_API_KEY", "channel-test-api-key");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config = common::config::HostConfig::default_for_local(temp.path().join("users"));
+        config.execution_mode = common::config::HostExecutionMode::HostOnly;
+        let state = crate::AppState::new(config).expect("app state");
+        let (host, mut guest) = common::transport::LocalTransport::pair(16);
+        let mut session = Session::load(
+            "conversation",
+            "owner",
+            "mock-conversation-owner",
+            "owner",
+            temp.path().join("transcript.json"),
+        )
+        .expect("session");
+        session.transport = Some(Box::new(host));
+
+        let channel = RecordingChannel::default();
+        let sent = channel.sent.clone();
+        let turn_state = state.clone();
+        let turn_channel = channel.clone();
+        let turn = tokio::spawn(async move {
+            run_channel_guest_turn(
+                &turn_state,
+                &turn_channel,
+                &mut session,
+                message_envelope::Payload::UserMessage(common::proto::ironclaw::UserMessage {
+                    text: "hello".to_string(),
+                }),
+                &[],
+                None,
+            )
+            .await
+        });
+
+        let user = guest
+            .recv()
+            .await
+            .expect("user recv")
+            .expect("user envelope");
+        assert!(matches!(
+            user.payload,
+            Some(message_envelope::Payload::UserMessage(_))
+        ));
+        guest
+            .send(MessageEnvelope {
+                user_id: "scheduler".to_string(),
+                session_id: "scheduler".to_string(),
+                msg_id: 0,
+                timestamp_ms: 1,
+                cap_token: String::new(),
+                payload: Some(message_envelope::Payload::JobTrigger(
+                    common::proto::ironclaw::JobTrigger {
+                        job_id: "job-1".to_string(),
+                    },
+                )),
+            })
+            .await
+            .expect("send trigger");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), guest.recv())
+                .await
+                .is_err(),
+            "scheduled job request must not interrupt the active guest turn"
+        );
+
+        guest
+            .send(MessageEnvelope {
+                user_id: "owner".to_string(),
+                session_id: "mock-conversation-owner".to_string(),
+                msg_id: 2,
+                timestamp_ms: 2,
+                cap_token: String::new(),
+                payload: Some(message_envelope::Payload::StreamDelta(
+                    common::proto::ironclaw::StreamDelta {
+                        delta: "answer".to_string(),
+                        done: true,
+                    },
+                )),
+            })
+            .await
+            .expect("send final answer");
+        let run = tokio::time::timeout(std::time::Duration::from_secs(2), guest.recv())
+            .await
+            .expect("scheduled job request timed out")
+            .expect("run recv")
+            .expect("run envelope");
+        let call_id = match run.payload {
+            Some(message_envelope::Payload::ToolCallRequest(request)) => {
+                assert_eq!(request.tool, "run_scheduled_job");
+                assert_eq!(request.input, "job-1");
+                request.call_id
+            }
+            other => panic!("expected scheduled job request, got {other:?}"),
+        };
+        guest
+            .send(MessageEnvelope {
+                user_id: "owner".to_string(),
+                session_id: "mock-conversation-owner".to_string(),
+                msg_id: 3,
+                timestamp_ms: 3,
+                cap_token: String::new(),
+                payload: Some(message_envelope::Payload::ToolCallResponse(
+                    common::proto::ironclaw::ToolCallResponse {
+                        call_id,
+                        ok: true,
+                        output: "job output".to_string(),
+                    },
+                )),
+            })
+            .await
+            .expect("send job response");
+        let status = guest
+            .recv()
+            .await
+            .expect("status recv")
+            .expect("status envelope");
+        assert!(matches!(
+            status.payload,
+            Some(message_envelope::Payload::JobStatus(_))
+        ));
+
+        let output = turn.await.expect("turn task").expect("guest turn");
+        assert_eq!(output, "answer\n\njob output");
+        let sent = sent.lock().expect("sent lock");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].1, "answer");
+        assert_eq!(sent[1].1, "job output");
+    }
+
+    #[tokio::test]
+    async fn closed_idle_transport_is_reset_for_retry() {
+        std::env::set_var("OPENAI_API_KEY", "channel-test-api-key");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config = common::config::HostConfig::default_for_local(temp.path().join("users"));
+        config.execution_mode = common::config::HostExecutionMode::HostOnly;
+        let state = crate::AppState::new(config).expect("app state");
+        let (host, guest) = common::transport::LocalTransport::pair(16);
+        drop(guest);
+        let mut session = Session::load(
+            "conversation",
+            "owner",
+            "mock-conversation-owner",
+            "owner",
+            temp.path().join("transcript.json"),
+        )
+        .expect("session");
+        session.transport = Some(Box::new(host));
+        let conversation_id = session.conversation_id.clone();
+        let mut sessions = HashMap::from([(conversation_id, session)]);
+
+        let channel = RecordingChannel::default();
+        drain_channel_background_events(&channel, &state, &mut sessions)
+            .await
+            .expect("drain closed transport");
+
+        let session = sessions.get("conversation").expect("session");
+        assert!(session.transport.is_none());
+        assert_eq!(session.transport_failures, 1);
+        assert!(session.next_transport_retry_ms > 0);
+    }
+
+    #[tokio::test]
+    async fn typing_presence_wraps_incoming_message_handling() {
+        std::env::set_var("OPENAI_API_KEY", "channel-test-api-key");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config = common::config::HostConfig::default_for_local(temp.path().join("users"));
+        config.execution_mode = common::config::HostExecutionMode::HostOnly;
+        let state = crate::AppState::new(config).expect("app state");
+        let mut session = Session::load(
+            "conversation",
+            "owner",
+            "mock-conversation-owner",
+            "owner",
+            temp.path().join("transcript.json"),
+        )
+        .expect("session");
+        let incoming = IncomingMessage {
+            sender_id: "owner".to_string(),
+            conversation_id: "conversation".to_string(),
+            text: "pins".to_string(),
+            timestamp_ms: 1,
+            upload: None,
+            reply_context: None,
+            reply: None,
+        };
+        let channel = RecordingChannel::default();
+        let typing = channel.typing.clone();
+        handle_incoming_with_typing(&state, &channel, &mut session, &incoming)
+            .await
+            .expect("memory command handling");
+        let typing = typing.lock().expect("typing lock");
+        assert_eq!(typing.as_slice(), [true, false]);
+    }
+
+    #[tokio::test]
+    async fn idle_agent_stream_and_artifact_are_forwarded_to_channel() {
+        std::env::set_var("OPENAI_API_KEY", "channel-test-api-key");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config = common::config::HostConfig::default_for_local(temp.path().join("users"));
+        config.execution_mode = common::config::HostExecutionMode::HostOnly;
+        let state = crate::AppState::new(config).expect("app state");
+        let (host, mut guest) = common::transport::LocalTransport::pair(16);
+        let mut session = Session::load(
+            "conversation",
+            "owner",
+            "mock-conversation-owner",
+            "owner",
+            temp.path().join("transcript.json"),
+        )
+        .expect("session");
+        session.transport = Some(Box::new(host));
+        let conversation_id = session.conversation_id.clone();
+        let mut sessions = HashMap::from([(conversation_id, session)]);
+
+        for payload in [
+            message_envelope::Payload::StreamDelta(common::proto::ironclaw::StreamDelta {
+                delta: "proactive".to_string(),
+                done: true,
+            }),
+            message_envelope::Payload::Artifact(common::proto::ironclaw::Artifact {
+                filename: "report.txt".to_string(),
+                mime_type: "text/plain".to_string(),
+                data: b"report".to_vec(),
+                caption: "report caption".to_string(),
+            }),
+        ] {
+            guest
+                .send(MessageEnvelope {
+                    user_id: "owner".to_string(),
+                    session_id: "mock-conversation-owner".to_string(),
+                    msg_id: 1,
+                    timestamp_ms: 1,
+                    cap_token: String::new(),
+                    payload: Some(payload),
+                })
+                .await
+                .expect("send proactive event");
+        }
+
+        let channel = RecordingChannel::default();
+        let sent = channel.sent.clone();
+        let artifacts = channel.artifacts.clone();
+        drain_channel_background_events(&channel, &state, &mut sessions)
+            .await
+            .expect("drain background events");
+
+        let sent = sent.lock().expect("sent lock");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "conversation");
+        assert_eq!(sent[0].1, "proactive");
+        let artifacts = artifacts.lock().expect("artifacts lock");
+        assert_eq!(
+            artifacts.as_slice(),
+            &[("conversation".to_string(), "report.txt".to_string())]
+        );
+        let session = sessions.get("conversation").expect("session");
+        let transcript_texts = session
+            .transcript
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(transcript_texts, ["proactive", "report caption"]);
+    }
+
+    #[allow(dead_code)]
+    fn assert_app_state_send_sync(state: &AppState) -> &AppState {
+        state
+    }
+}

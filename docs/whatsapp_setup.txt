@@ -3,8 +3,10 @@ whatsapp setup for ironclawd
 prerequisites
 - rust toolchain installed
 - valid host config at ~/.config/ironclaw/ironclawd.toml or IRONCLAWD_CONFIG
+- OPENAI_API_KEY (or the configured transcription api_key_env) in the environment when
+  voice-note transcription is enabled
 
-host config
+minimal host config
 [whatsapp]
 enabled = true
 session_dir = "data/whatsapp"
@@ -12,30 +14,90 @@ auth_method = "md5"
 qr_timeout_ms = 120000
 allowlist = ["+15551234567"]
 self_chat_enabled = false
+groups = []
+require_mention = true
+max_media_bytes = 8388608
 
-environment overrides
-- WHATSAPP_SESSION_PATH: overrides whatsapp.session_dir
+[whatsapp.transcription]
+base_url = ""
+model = "whisper-1"
+api_key_env = "OPENAI_API_KEY"
+
+configuration notes
+- session_dir is normally a directory; credentials are stored in <session_dir>/session.db.
+  for backward compatibility a path ending in .db is treated as the sqlite file itself.
+- WHATSAPP_SESSION_PATH overrides whatsapp.session_dir.
+- allowlist entries are exact phone numbers or lid user ids. punctuation such as spaces,
+  plus signs, dashes, and parentheses is ignored while matching.
+- self_chat_enabled=true accepts messages from the owner's own "message yourself" chat.
+  the default empty allowlist does not admit strangers.
+- groups is empty by default, so all group messages are ignored. add exact group jids
+  (for example "120363000000000000@g.us"; the bare id is also accepted) to opt in.
+  with RUST_LOG=debug, ignored group messages log the group jid so it can be copied here.
+- require_mention=true is the safe default for groups: the bot responds only when its
+  phone number or lid is mentioned, or when the message replies to a bot message.
+  set it to false only for groups where every message should reach the agent.
+  messages authored by the linked account itself in groups are ignored to prevent
+  echo loops. admitted group messages are acted on with the linked owner's agent
+  privileges, so only allow trusted groups.
+- max_media_bytes applies to whatsapp media download/upload. inbound files sent into a
+  firecracker guest are additionally bounded by the guest's 8 mib uploaded-file ceiling.
 
 run command
 cargo run -p ironclawd -- --whatsapp
+# or, with an explicit config:
+cargo run -p ironclawd -- --config configs/ironclawd.whatsapp.toml
 
 qr login flow
-1. start ironclawd with --whatsapp
+1. start ironclawd with whatsapp enabled
 2. wait for terminal qr rendering
 3. in mobile whatsapp, open settings > linked devices > link a device
 4. scan the terminal qr code
 5. wait for pairing success and connected logs
+6. the raw qr payload is also written with mode 0600 to <session_dir>/pairing-qr.txt
+   until pairing succeeds, which is useful for headless setups
 
-session persistence
-- credentials are persisted in sqlite at <session_dir>/session.db
-- if session_dir ends with .db, that file path is used directly
-
-message flow
-- incoming personal chat dm is received from whatsapp websocket events
-- ironclawd routes message into user session and runtime
-- final assistant output is sent back to sender jid
+message behavior
+- incoming direct messages are admitted only from the self-chat (when enabled) or the
+  exact allowlist; broadcasts and status posts are ignored.
+- incoming images, videos, documents, stickers, and audio/voice notes are downloaded.
+  captions become the user's request. uncaptioned media receives a short default analysis
+  prompt.
+- media is delivered to the agent through the same UploadedFile envelope path used by
+  websocket uploads, so file analysis requires firecracker guest execution. in host-only
+  mode binary media is rejected with a useful error.
+- voice notes are transcribed when whatsapp.transcription.base_url is configured. the
+  implementation posts multipart form data to <base_url>/audio/transcriptions using the
+  configured model and bearer token from api_key_env. a successful transcript is handled
+  as text and therefore also works in host-only mode. if transcription is unavailable or
+  not configured, the audio file is passed to the guest with a note explaining that it
+  should be inspected as audio.
+- assistant markdown is converted to whatsapp formatting: bold, italic, strikethrough,
+  inline code, code fences, headings, and links.
+- responses quote the triggering whatsapp message where the protocol supports it. when
+  the inbound message itself is a reply, a compact note with the quoted text/media
+  placeholder is included in the agent prompt so the agent has the reply context.
+- incoming messages are marked read and the bot sends composing/paused presence while
+  a turn is running.
+- artifacts published by the agent are uploaded as native whatsapp image, video, audio,
+  or document media according to mime type. audio captions are sent as a separate text
+  message because whatsapp audio messages do not carry captions.
+- scheduled-job output and other guest-initiated artifacts/stream messages are drained
+  even while no user turn is active and are delivered proactively to the originating
+  conversation.
+- each whatsapp conversation gets its own transcript and firecracker workspace/vm key,
+  while sharing the configured entry/owner agent identity and host-side long-term memory;
+  guest workspace-local memory remains per conversation. conversations with existing
+  transcripts are restored at startup so guest schedulers can resume after a daemon restart.
 
 testing checklist
-- send/receive: send a dm and verify reply
-- persistence: restart ironclawd and verify no new qr required
-- reconnection: restart ironclawd and verify message loop resumes
+- send/receive: send a dm and verify a quoted reply
+- persistence: restart ironclawd and verify no new qr is required
+- reconnection: restart ironclawd and verify the message loop resumes
+- media: send a small image/document with a caption and verify the agent inspects it
+- voice: enable transcription, send a voice note, and verify the transcript is answered
+- outbound media: ask the agent to create a small png or pdf and verify native delivery
+- groups: add a test group jid, mention the linked account, and verify only mentions or
+  replies to the bot receive responses
+- proactive: schedule a job in the guest and verify its result arrives without sending
+  another user message first
