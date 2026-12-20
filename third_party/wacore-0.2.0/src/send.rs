@@ -429,16 +429,26 @@ pub async fn prepare_dm_stanza<
     }
 
     if !own_other_devices.is_empty() {
-        let (nodes, inc) = encrypt_for_devices(
+        // IRONCLAW PATCH: the copy for our own other devices is best-effort.
+        // On LID-migrated accounts 0.2.0 addresses them by phone number and the
+        // prekey fetch fails with 400; that must not block the actual reply.
+        match encrypt_for_devices(
             stores,
             resolver,
             &own_other_devices,
             &own_devices_plaintext,
             &enc_extra_attrs,
         )
-        .await?;
-        participant_nodes.extend(nodes);
-        includes_prekey_message = includes_prekey_message || inc;
+        .await
+        {
+            Ok((nodes, inc)) => {
+                participant_nodes.extend(nodes);
+                includes_prekey_message = includes_prekey_message || inc;
+            }
+            Err(err) => {
+                log::warn!("skipping own-device copy of DM: {err}");
+            }
+        }
     }
 
     let mut message_content_nodes = vec![
