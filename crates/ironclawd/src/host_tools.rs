@@ -4,12 +4,66 @@ use tools::{BrowserAutomationTool, Tool};
 
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 8_000;
 
+/// Explicit host filesystem and command execution policy for one agent identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostToolPolicy {
+    /// Permit absolute or workspace-relative filesystem paths outside the workspace.
+    pub unrestricted_fs: bool,
+    /// Permit shell command execution at all.
+    pub allow_bash: bool,
+    /// Permit arbitrary shell commands rather than applying the restricted-command blocklist.
+    pub unrestricted_commands: bool,
+    /// Exempt network-oriented commands from the restricted-command blocklist.
+    pub allow_network_commands: bool,
+    /// Maximum shell command runtime.
+    pub command_timeout_seconds: u64,
+    /// Additional canonicalizable directory prefixes available for reads.
+    pub extra_read_dirs: Vec<PathBuf>,
+    /// Additional canonicalizable directory prefixes available for writes.
+    pub extra_write_dirs: Vec<PathBuf>,
+}
+
+impl HostToolPolicy {
+    /// Compatibility policy matching IronClaw's historic host-only sandbox behavior.
+    pub fn sandboxed_default() -> Self {
+        Self {
+            unrestricted_fs: false,
+            allow_bash: true,
+            unrestricted_commands: false,
+            allow_network_commands: false,
+            command_timeout_seconds: 10,
+            extra_read_dirs: Vec::new(),
+            extra_write_dirs: Vec::new(),
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub async fn run_host_tool(
     allowed_tools: &[String],
     allowed_domains: &[String],
     user_id: &str,
     tool: &str,
     input: &str,
+) -> Result<String, String> {
+    run_host_tool_with_policy(
+        allowed_tools,
+        allowed_domains,
+        user_id,
+        tool,
+        input,
+        &HostToolPolicy::sandboxed_default(),
+    )
+    .await
+}
+
+pub async fn run_host_tool_with_policy(
+    allowed_tools: &[String],
+    allowed_domains: &[String],
+    user_id: &str,
+    tool: &str,
+    input: &str,
+    policy: &HostToolPolicy,
 ) -> Result<String, String> {
     if !allowed_tools.iter().any(|t| t == tool) {
         return Err(format!("tool not allowed: {tool}"));
@@ -18,9 +72,9 @@ pub async fn run_host_tool(
     let ws_root = host_workspace_root(user_id)?;
 
     match tool {
-        "bash" => run_bash(&ws_root, input).await,
-        "file_read" => file_read(&ws_root, input).await,
-        "file_write" => file_write(&ws_root, input).await,
+        "bash" => run_bash(&ws_root, input, policy).await,
+        "file_read" => file_read_with_policy(&ws_root, input, policy).await,
+        "file_write" => file_write_with_policy(&ws_root, input, policy).await,
         "browser" => run_browser(&ws_root, allowed_domains, input).await,
         "weather" => run_weather(allowed_domains, input).await,
         _ => Err(format!("unknown tool: {tool}")),
@@ -50,15 +104,20 @@ fn host_workspace_root(user_id: &str) -> Result<PathBuf, String> {
     Ok(root)
 }
 
-async fn run_bash(cwd: &Path, cmd: &str) -> Result<String, String> {
+async fn run_bash(cwd: &Path, cmd: &str, policy: &HostToolPolicy) -> Result<String, String> {
     use tokio::process::Command;
 
-    if let Some(pattern) = blocked_bash_pattern(cmd) {
-        return Err(format!("bash blocked by policy: contains '{pattern}'"));
+    if !policy.allow_bash {
+        return Err("bash not allowed for this role".to_string());
+    }
+    if !policy.unrestricted_commands {
+        if let Some(pattern) = blocked_bash_pattern_for_policy(cmd, policy.allow_network_commands) {
+            return Err(format!("bash blocked by policy: contains '{pattern}'"));
+        }
     }
 
     let output = match tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(policy.command_timeout_seconds.max(1)),
         Command::new("bash")
             .arg("-lc")
             .arg(cmd)
@@ -82,30 +141,64 @@ async fn run_bash(cwd: &Path, cmd: &str) -> Result<String, String> {
     }
 }
 
+const NETWORK_COMMAND_PATTERNS: &[&str] = &["curl ", "wget ", "ssh ", "scp ", "nc ", "netcat"];
+const RESTRICTED_COMMAND_PATTERNS: &[&str] = &["rm ", "sudo"];
+
+#[allow(dead_code)]
 fn blocked_bash_pattern(cmd: &str) -> Option<&'static str> {
-    let lower = cmd.to_lowercase();
-    [
-        "rm ", "sudo", "curl ", "wget ", "ssh ", "scp ", "nc ", "netcat",
-    ]
-    .into_iter()
-    .find(|pattern| lower.contains(pattern))
+    blocked_bash_pattern_for_policy(cmd, false)
 }
 
+fn blocked_bash_pattern_for_policy(
+    cmd: &str,
+    allow_network_commands: bool,
+) -> Option<&'static str> {
+    let lower = cmd.to_lowercase();
+    RESTRICTED_COMMAND_PATTERNS
+        .iter()
+        .chain(
+            (!allow_network_commands)
+                .then_some(NETWORK_COMMAND_PATTERNS)
+                .into_iter()
+                .flatten(),
+        )
+        .copied()
+        .find(|pattern| lower.contains(pattern))
+}
+
+#[allow(dead_code)]
 async fn file_read(root: &Path, path: &str) -> Result<String, String> {
-    let full = safe_join(root, path)?;
+    file_read_with_policy(root, path, &HostToolPolicy::sandboxed_default()).await
+}
+
+async fn file_read_with_policy(
+    root: &Path,
+    path: &str,
+    policy: &HostToolPolicy,
+) -> Result<String, String> {
+    let full = resolve_file_path(root, path, policy, false)?;
     tokio::fs::read_to_string(&full)
         .await
         .map_err(|e| format!("read failed: {e}"))
 }
 
+#[allow(dead_code)]
 async fn file_write(root: &Path, input: &str) -> Result<String, String> {
+    file_write_with_policy(root, input, &HostToolPolicy::sandboxed_default()).await
+}
+
+async fn file_write_with_policy(
+    root: &Path,
+    input: &str,
+    policy: &HostToolPolicy,
+) -> Result<String, String> {
     let mut parts = input.splitn(2, '\n');
     let path = parts.next().unwrap_or("").trim();
     let contents = parts.next().unwrap_or("");
     if path.is_empty() {
         return Err("missing path".to_string());
     }
-    let full = safe_join(root, path)?;
+    let full = resolve_file_path(root, path, policy, true)?;
     if let Some(parent) = full.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -115,6 +208,111 @@ async fn file_write(root: &Path, input: &str) -> Result<String, String> {
         .await
         .map_err(|e| format!("write failed: {e}"))?;
     Ok("ok".to_string())
+}
+
+fn resolve_file_path(
+    root: &Path,
+    path: &str,
+    policy: &HostToolPolicy,
+    write: bool,
+) -> Result<PathBuf, String> {
+    if policy.unrestricted_fs {
+        let raw = PathBuf::from(path);
+        return Ok(if raw.is_absolute() {
+            raw
+        } else {
+            root.join(raw)
+        });
+    }
+
+    if path_within_prefix(root, path).is_ok() {
+        return resolve_workspace_path(root, path);
+    }
+
+    let raw = PathBuf::from(path);
+    if raw.is_absolute() {
+        let extra_dirs = if write {
+            &policy.extra_write_dirs
+        } else {
+            &policy.extra_read_dirs
+        };
+        for dir in extra_dirs {
+            if path_within_prefix(dir, path).is_ok() {
+                return Ok(raw);
+            }
+        }
+    }
+    Err(if write {
+        "path escapes workspace or allowed write directories".to_string()
+    } else {
+        "path escapes workspace or allowed read directories".to_string()
+    })
+}
+
+fn resolve_workspace_path(root: &Path, path: &str) -> Result<PathBuf, String> {
+    let raw = PathBuf::from(path);
+    let candidate = if raw.is_absolute() {
+        raw
+    } else {
+        root.join(raw)
+    };
+    if path_within_prefix(root, &candidate.to_string_lossy()).is_err() {
+        return Err("path escapes workspace".to_string());
+    }
+    Ok(candidate)
+}
+
+fn path_within_prefix(prefix: &Path, path: &str) -> Result<PathBuf, String> {
+    let raw = PathBuf::from(path);
+    let candidate = if raw.is_absolute() {
+        raw
+    } else {
+        prefix.join(raw)
+    };
+    let canonical_prefix = canonicalize_existing_prefix(prefix)?;
+    let canonical_candidate = canonicalize_existing_prefix(&candidate)?;
+    if !canonical_candidate.starts_with(&canonical_prefix) {
+        return Err("path escapes allowed directory".to_string());
+    }
+    Ok(candidate)
+}
+
+/// Canonicalize the deepest existing ancestor and then interpret the missing
+/// suffix component-by-component. This preserves operating-system symlink and
+/// `..` semantics instead of lexically collapsing a symlink away before the
+/// canonical prefix check.
+fn canonicalize_existing_prefix(path: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    if let Ok(canonical) = path.canonicalize() {
+        return Ok(canonical);
+    }
+
+    let mut missing = Vec::new();
+    let mut cursor = path.to_path_buf();
+    loop {
+        match cursor.components().next_back() {
+            Some(Component::Normal(part)) => missing.push(part.to_os_string()),
+            Some(Component::ParentDir) => missing.push(std::ffi::OsString::from("..")),
+            Some(Component::CurDir) => missing.push(std::ffi::OsString::from(".")),
+            Some(Component::RootDir) | Some(Component::Prefix(_)) | None => {}
+        }
+        if !cursor.pop() {
+            break;
+        }
+        if let Ok(canonical) = cursor.canonicalize() {
+            let mut resolved = canonical;
+            for part in missing.iter().rev() {
+                if part == ".." {
+                    resolved.pop();
+                } else if part != "." {
+                    resolved.push(part);
+                }
+            }
+            return Ok(resolved);
+        }
+    }
+    Err("canonicalize path failed: no existing ancestor".to_string())
 }
 
 async fn run_browser(
@@ -311,32 +509,12 @@ fn weather_code_description(code: u8) -> &'static str {
     }
 }
 
-fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
-    let rel = rel.trim_start_matches('/');
-    let candidate = root.join(rel);
-    let canon_root = root
-        .canonicalize()
-        .map_err(|e| format!("canonicalize root failed: {e}"))?;
-
-    // parent might not exist yet, so canonicalize a best-effort path.
-    let canon_candidate = candidate
-        .parent()
-        .unwrap_or(&candidate)
-        .canonicalize()
-        .unwrap_or_else(|_| canon_root.clone())
-        .join(candidate.file_name().unwrap_or_default());
-
-    if !canon_candidate.starts_with(&canon_root) {
-        return Err("path escapes workspace".to_string());
-    }
-    Ok(candidate)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        blocked_bash_pattern, domain_is_allowed, file_read, file_write, format_weather_response,
-        requested_weather_cities,
+        blocked_bash_pattern, blocked_bash_pattern_for_policy, domain_is_allowed, file_read,
+        file_read_with_policy, file_write, file_write_with_policy, format_weather_response,
+        requested_weather_cities, run_bash, HostToolPolicy,
     };
 
     fn temp_root(name: &str) -> std::path::PathBuf {
@@ -377,6 +555,136 @@ mod tests {
         let read = file_read(&root, "notes/a.txt").await;
         assert_eq!(read.ok().as_deref(), Some("hello"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn network_command_blocks_are_configurable() {
+        assert_eq!(
+            blocked_bash_pattern_for_policy("curl https://example.com", false),
+            Some("curl ")
+        );
+        assert_eq!(
+            blocked_bash_pattern_for_policy("curl https://example.com", true),
+            None
+        );
+        assert_eq!(
+            blocked_bash_pattern_for_policy("sudo curl https://example.com", true),
+            Some("sudo")
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_policy_denies_non_owner_and_restricted_patterns() {
+        let root = temp_root("bash-policy");
+        let mut policy = HostToolPolicy::sandboxed_default();
+        policy.allow_bash = false;
+        let denied = run_bash(&root, "echo hello", &policy).await;
+        assert_eq!(
+            denied.err().as_deref(),
+            Some("bash not allowed for this role")
+        );
+
+        policy.allow_bash = true;
+        let blocked = run_bash(&root, "echo 'rm '", &policy).await;
+        assert!(blocked
+            .err()
+            .is_some_and(|err| err.contains("bash blocked by policy")));
+
+        policy.unrestricted_commands = true;
+        let allowed = run_bash(&root, "echo 'rm '", &policy).await;
+        assert_eq!(allowed.ok().as_deref(), Some("rm \n"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn unrestricted_owner_policy_can_read_and_write_outside_workspace() {
+        let root = temp_root("owner-workspace");
+        let outside = temp_root("owner-outside");
+        let outside_file = outside.join("notes.txt");
+        let mut policy = HostToolPolicy::sandboxed_default();
+        policy.unrestricted_fs = true;
+
+        let input = format!("{}\nowner controlled", outside_file.display());
+        assert!(file_write_with_policy(&root, &input, &policy).await.is_ok());
+        let read = file_read_with_policy(&root, &outside_file.to_string_lossy(), &policy).await;
+        assert_eq!(read.ok().as_deref(), Some("owner controlled"));
+
+        let mut sandboxed = HostToolPolicy::sandboxed_default();
+        sandboxed.unrestricted_fs = false;
+        assert!(
+            file_read_with_policy(&root, &outside_file.to_string_lossy(), &sandboxed)
+                .await
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_symlink_cannot_escape_through_parent_traversal() {
+        let root = temp_root("symlink-workspace");
+        let outside = temp_root("symlink-outside");
+        std::os::unix::fs::symlink(&outside, root.join("link")).expect("create symlink");
+
+        assert!(file_write(&root, "link/escape.txt\nblocked").await.is_err());
+        assert!(file_write(&root, "link/../escape.txt\nblocked")
+            .await
+            .is_err());
+        assert!(!outside.join("escape.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
+    async fn bash_command_timeout_is_configurable() {
+        let root = temp_root("bash-timeout");
+        let mut policy = HostToolPolicy::sandboxed_default();
+        policy.command_timeout_seconds = 1;
+        let timed_out = run_bash(&root, "sleep 1.2; echo done", &policy).await;
+        assert_eq!(timed_out.err().as_deref(), Some("bash timed out"));
+
+        policy.command_timeout_seconds = 2;
+        let completed = run_bash(&root, "sleep 1.2; echo done", &policy).await;
+        assert_eq!(completed.ok().as_deref(), Some("done\n"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn extra_read_and_write_dirs_use_canonical_prefixes() {
+        let root = temp_root("extra-workspace");
+        let base = temp_root("extra-base");
+        let extra = base.join("allowed");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&extra).expect("extra dir");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        let mut policy = HostToolPolicy::sandboxed_default();
+        policy.extra_read_dirs = vec![extra.clone()];
+        policy.extra_write_dirs = vec![extra.clone()];
+
+        let allowed_file = extra.join("templates").join("report.txt");
+        let write_input = format!("{}\ntemplate", allowed_file.display());
+        assert!(file_write_with_policy(&root, &write_input, &policy)
+            .await
+            .is_ok());
+        let read = file_read_with_policy(&root, &allowed_file.to_string_lossy(), &policy).await;
+        assert_eq!(read.ok().as_deref(), Some("template"));
+
+        let traversal = extra.join("..").join("outside").join("escape.txt");
+        let traversal_input = format!("{}\nblocked", traversal.display());
+        assert!(file_write_with_policy(&root, &traversal_input, &policy)
+            .await
+            .is_err());
+        assert!(!outside.join("escape.txt").exists());
+
+        policy.extra_read_dirs.clear();
+        assert!(
+            file_read_with_policy(&root, &allowed_file.to_string_lossy(), &policy)
+                .await
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

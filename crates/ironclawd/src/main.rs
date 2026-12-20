@@ -11,6 +11,7 @@ mod llm_client;
 mod mcp;
 mod mcp_confirm;
 mod oauth;
+mod permissions;
 mod private_store;
 mod soul_guard;
 mod whatsapp;
@@ -40,7 +41,7 @@ use common::slack::{parse_slack_message, SlackResponse, SlackUrlVerification};
 use daemon::GatewayCommand;
 use farm::{FarmRegistry, FarmTask, TaskLedger, TaskState};
 use futures::{SinkExt, StreamExt};
-use host_tools::{run_host_tool, truncate_tool_output};
+use host_tools::{run_host_tool_with_policy, truncate_tool_output};
 use include_dir::{include_dir, Dir};
 use llm_client::{ConversationMessage, LlmClient};
 use memory::{
@@ -958,15 +959,6 @@ pub(crate) fn whatsapp_is_self_chat(sender_jid: &str, own_user_keys: &[String]) 
     !sender.is_empty() && own_user_keys.iter().any(|own| own == &sender)
 }
 
-pub(crate) fn whatsapp_contact_agent_id(sender_jid: &str) -> String {
-    let key = whatsapp_user_key(sender_jid);
-    if key.is_empty() {
-        "whatsapp-contact-unknown".to_string()
-    } else {
-        format!("whatsapp-contact-{key}")
-    }
-}
-
 pub(crate) fn whatsapp_channel_agent(
     config: &HostConfig,
     sender_jid: &str,
@@ -975,11 +967,7 @@ pub(crate) fn whatsapp_channel_agent(
     // Allowlisted WhatsApp contacts are distinct channel users. They must not
     // inherit the owner's personal MCP grants merely because they share the
     // historic owner-facing assistant runtime.
-    if config.assistant.mcp.is_empty() || is_self_chat {
-        whatsapp_default_agent(config)
-    } else {
-        whatsapp_contact_agent_id(sender_jid)
-    }
+    permissions::agent_id_for_whatsapp(config, sender_jid, is_self_chat)
 }
 
 async fn ws_handler(
@@ -2959,12 +2947,14 @@ async fn execute_requested_host_tool(
     } else if request.tool == "share_artifact" {
         share_a2a_artifact(state, user_id, active_task_id, &request.input)
     } else {
-        run_host_tool(
+        let host_tool_policy = permissions::host_tool_policy_for_agent(&state.host_config, user_id);
+        run_host_tool_with_policy(
             host_allowed_tools,
             &state.host_config.security.network.allowed_domains,
             user_id,
             &request.tool,
             &request.input,
+            &host_tool_policy,
         )
         .await
     };
@@ -3228,12 +3218,14 @@ async fn create_delegated_task(
     let capability: farm::CapabilityUri = format!("agent://{}/{}", input.assignee, input.skill)
         .parse()
         .map_err(|err| format!("delegate capability is invalid: {err}"))?;
-    let allowed = state
-        .farm_registry
-        .capabilities_for(requester)
-        .map_err(|err| err.to_string())?
-        .into_iter()
-        .any(|candidate| candidate.uri == capability);
+    let allowed =
+        owner_delegation_capability_allowed(state, requester, &input.assignee, &input.skill)
+            || state
+                .farm_registry
+                .capabilities_for(requester)
+                .map_err(|err| err.to_string())?
+                .into_iter()
+                .any(|candidate| candidate.uri == capability);
     if !allowed {
         return Err(format!(
             "agent {requester} may not delegate {} to {}",
@@ -3597,12 +3589,13 @@ fn create_channel_farm_task(
     let capability: farm::CapabilityUri = format!("agent://{assignee}/{skill}")
         .parse()
         .map_err(|err| IronclawError::new(format!("invalid task capability: {err}")))?;
-    let allowed = state
-        .farm_registry
-        .capabilities_for(requester)
-        .map_err(|err| IronclawError::new(err.to_string()))?
-        .into_iter()
-        .any(|candidate| candidate.uri == capability);
+    let allowed = owner_delegation_capability_allowed(state, requester, assignee, skill)
+        || state
+            .farm_registry
+            .capabilities_for(requester)
+            .map_err(|err| IronclawError::new(err.to_string()))?
+            .into_iter()
+            .any(|candidate| candidate.uri == capability);
     if !allowed {
         return Err(IronclawError::new(format!(
             "{requester} may not assign {skill} to {assignee}"
@@ -3823,18 +3816,45 @@ fn allowed_tools_for_runtime(
     )
 }
 
+fn owner_subagents_allowed(config: &HostConfig, agent_id: &str) -> bool {
+    config.permissions.owner_subagents_enabled && agent_id == whatsapp_default_agent(config)
+}
+
+/// The owner sub-agent escape hatch is still limited to skills explicitly
+/// published by a registered assignee; it does not make arbitrary task shapes valid.
+fn owner_delegation_capability_allowed(
+    state: &AppState,
+    requester: &str,
+    assignee: &str,
+    skill: &str,
+) -> bool {
+    owner_subagents_allowed(&state.host_config, requester)
+        && state.farm_registry.get(assignee).is_some_and(|record| {
+            record
+                .manifest
+                .skills
+                .iter()
+                .any(|candidate| candidate.id == skill)
+        })
+}
+
 fn allowed_tools_for_agent(state: &AppState, agent_id: &str) -> Vec<String> {
     let mut tools = allowed_tools_for_runtime(
         state.local_guest,
         state.guest_allow_bash,
         state.guest_allow_browser,
     );
+    let owner_subagents = owner_subagents_allowed(&state.host_config, agent_id);
     let Some(record) = state.farm_registry.get(agent_id) else {
         if state.mcp_gateway.has_personal_grants(agent_id) {
             tools.push("mcp_call".to_string());
-            tools.sort();
-            tools.dedup();
         }
+        if owner_subagents {
+            tools.push("delegate_task".to_string());
+            tools.push("await_task".to_string());
+        }
+        tools.sort();
+        tools.dedup();
         return tools;
     };
     // Farm agents install reusable tools exclusively as Wasm modules.
@@ -3851,7 +3871,7 @@ fn allowed_tools_for_agent(state: &AppState, agent_id: &str) -> Vec<String> {
     }
     tools.push("share_artifact".to_string());
     tools.push("import_artifact".to_string());
-    if !record.manifest.a2a.delegate_to.is_empty() {
+    if owner_subagents || !record.manifest.a2a.delegate_to.is_empty() {
         tools.push("delegate_task".to_string());
         tools.push("await_task".to_string());
     }
@@ -3908,11 +3928,11 @@ mod tests {
         allowed_tools_for_runtime, brain_ext4_path, decode_host_plan_request,
         decode_websocket_upload, deterministic_a2a_plan, deterministic_await_a2a_plan,
         finalize_requested_host_tool_response, handle_guest_job_trigger, join_optional_task,
-        resolve_owner_user_id, should_enter_idle_sleep, telegram_default_agent, tool_specs,
-        validate_inbound_upload, websocket_user_id, whatsapp_channel_agent, whatsapp_default_agent,
-        whatsapp_is_self_chat, whatsapp_user_key, ws_text_to_guest_payload, AppState,
-        ChannelSource, IronclawError, RuntimeExecutionMode, ToolLoopObservation, ToolPlan,
-        MAX_INBOUND_FILE_BYTES,
+        owner_delegation_capability_allowed, resolve_owner_user_id, should_enter_idle_sleep,
+        telegram_default_agent, tool_specs, validate_inbound_upload, websocket_user_id,
+        whatsapp_channel_agent, whatsapp_default_agent, whatsapp_is_self_chat, whatsapp_user_key,
+        ws_text_to_guest_payload, AppState, ChannelSource, IronclawError, RuntimeExecutionMode,
+        ToolLoopObservation, ToolPlan, MAX_INBOUND_FILE_BYTES,
     };
     use crate::channel::session::{
         load_channel_transcript, save_channel_transcript, split_channel_chunks, ChannelTranscript,
@@ -3928,6 +3948,12 @@ mod tests {
     use prost::Message;
 
     fn personal_assistant_test_state() -> (tempfile::TempDir, AppState) {
+        personal_assistant_test_state_with(|_| {})
+    }
+
+    fn personal_assistant_test_state_with(
+        configure: impl FnOnce(&mut common::config::HostConfig),
+    ) -> (tempfile::TempDir, AppState) {
         std::env::set_var("OPENAI_API_KEY", "test-only-api-key");
         let directory = tempfile::tempdir().expect("tempdir");
         let mut config =
@@ -3950,6 +3976,7 @@ mod tests {
             confirm: vec!["send_gmail_message".to_string()],
             read_only: vec!["search_gmail_messages".to_string()],
         }];
+        configure(&mut config);
         let state = AppState::new(config).expect("assistant app state");
         (directory, state)
     }
@@ -3975,7 +4002,7 @@ mod tests {
     }
 
     #[test]
-    fn personal_assistant_identity_is_consistent_across_channel_defaults() {
+    fn whatsapp_channel_agent_identity_is_consistent_across_channel_defaults() {
         let (_directory, state) = personal_assistant_test_state();
         let config = state.host_config.as_ref();
         assert_eq!(websocket_user_id(config, None), "owner");
@@ -4006,12 +4033,79 @@ mod tests {
         let contact_tools = allowed_tools_for_agent(&state, "whatsapp-contact-15551234567");
         assert!(!contact_tools.iter().any(|tool| tool == "mcp_call"));
 
+        let group_jid = "120363000000000000@g.us";
+        assert_eq!(
+            whatsapp_channel_agent(config, group_jid, false),
+            "whatsapp-group-120363000000000000"
+        );
+
         let mut legacy_config = config.clone();
         legacy_config.assistant.mcp.clear();
         assert_eq!(
             whatsapp_channel_agent(&legacy_config, contact_jid, false),
-            "owner"
+            "whatsapp-contact-15551234567"
         );
+        assert_eq!(
+            whatsapp_channel_agent(&legacy_config, group_jid, false),
+            "whatsapp-group-120363000000000000"
+        );
+    }
+
+    #[test]
+    fn owner_subagent_tools_are_explicitly_config_gated() {
+        let (_directory, state) = personal_assistant_test_state();
+        let owner_tools = allowed_tools_for_agent(&state, "owner");
+        assert!(!owner_tools.iter().any(|tool| tool == "delegate_task"));
+        assert!(!owner_tools.iter().any(|tool| tool == "await_task"));
+
+        let (_directory, state) = personal_assistant_test_state_with(|config| {
+            config.permissions.owner_subagents_enabled = true;
+        });
+        let owner_tools = allowed_tools_for_agent(&state, "owner");
+        assert!(owner_tools.iter().any(|tool| tool == "delegate_task"));
+        assert!(owner_tools.iter().any(|tool| tool == "await_task"));
+
+        let contact_tools = allowed_tools_for_agent(&state, "whatsapp-contact-15551234567");
+        assert!(!contact_tools.iter().any(|tool| tool == "delegate_task"));
+        assert!(!contact_tools.iter().any(|tool| tool == "await_task"));
+    }
+
+    #[test]
+    fn owner_subagent_delegation_is_limited_to_registered_published_skills() {
+        let (_directory, mut state) = personal_assistant_test_state_with(|config| {
+            config.permissions.owner_subagents_enabled = true;
+        });
+        let worker = farm::AgentManifest::from_toml(
+            r#"
+id = "worker"
+name = "Worker"
+role = "worker"
+
+[[skills]]
+id = "research"
+description = "Research a topic"
+"#,
+        )
+        .expect("worker manifest");
+        state.farm_registry = std::sync::Arc::new(
+            farm::FarmRegistry::from_manifests(vec![worker]).expect("worker registry"),
+        );
+
+        assert!(owner_delegation_capability_allowed(
+            &state, "owner", "worker", "research"
+        ));
+        assert!(!owner_delegation_capability_allowed(
+            &state,
+            "owner",
+            "worker",
+            "undeclared"
+        ));
+        assert!(!owner_delegation_capability_allowed(
+            &state,
+            "whatsapp-contact-15551234567",
+            "worker",
+            "research"
+        ));
     }
 
     #[test]
