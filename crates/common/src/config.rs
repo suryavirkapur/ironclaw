@@ -556,21 +556,268 @@ impl Default for HostFarmConfig {
     }
 }
 
+/// Delivery channel used for proactive owner-facing assistant messages.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HostAssistantDeliveryChannel {
+    #[serde(rename = "whatsapp")]
+    WhatsApp,
+    #[serde(rename = "telegram")]
+    Telegram,
+}
+
+impl HostAssistantDeliveryChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WhatsApp => "whatsapp",
+            Self::Telegram => "telegram",
+        }
+    }
+}
+
+fn default_assistant_persona() -> String {
+    "chief_of_staff".to_string()
+}
+
+fn default_owner_timezone() -> String {
+    "UTC".to_string()
+}
+
+fn default_morning_brief_time() -> String {
+    "08:00".to_string()
+}
+
+fn default_evening_wrap_time() -> String {
+    "18:00".to_string()
+}
+
+/// Configurable preset for a host-side agent routine. `time` is local wall
+/// time in the owner's configured IANA timezone, in `HH:MM` form.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HostAssistantRoutinePresetConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_morning_brief_time")]
+    pub time: String,
+    /// Optional replacement for the built-in prompt. The built-in prompts are
+    /// deliberately operational and reference the owner's mail, calendar, and
+    /// open follow-ups through the host tools available to the assistant.
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+impl Default for HostAssistantRoutinePresetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            time: default_morning_brief_time(),
+            prompt: None,
+        }
+    }
+}
+
+fn default_evening_wrap_preset() -> HostAssistantRoutinePresetConfig {
+    HostAssistantRoutinePresetConfig {
+        enabled: false,
+        time: default_evening_wrap_time(),
+        prompt: None,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct HostAssistantRoutinesConfig {
+    pub morning_brief: HostAssistantRoutinePresetConfig,
+    pub evening_wrap: HostAssistantRoutinePresetConfig,
+}
+
+impl<'de> Deserialize<'de> for HostAssistantRoutinesConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawPreset {
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default)]
+            time: Option<String>,
+            #[serde(default)]
+            prompt: Option<String>,
+        }
+
+        #[derive(Default, Deserialize)]
+        struct RawRoutines {
+            #[serde(default)]
+            morning_brief: Option<RawPreset>,
+            #[serde(default)]
+            evening_wrap: Option<RawPreset>,
+        }
+
+        fn preset(raw: Option<RawPreset>, default_time: &str) -> HostAssistantRoutinePresetConfig {
+            let raw = raw.unwrap_or(RawPreset {
+                enabled: false,
+                time: None,
+                prompt: None,
+            });
+            HostAssistantRoutinePresetConfig {
+                enabled: raw.enabled,
+                time: raw.time.unwrap_or_else(|| default_time.to_string()),
+                prompt: raw.prompt,
+            }
+        }
+
+        let raw = RawRoutines::deserialize(deserializer)?;
+        Ok(Self {
+            morning_brief: preset(raw.morning_brief, &default_morning_brief_time()),
+            evening_wrap: preset(raw.evening_wrap, &default_evening_wrap_time()),
+        })
+    }
+}
+
+impl Default for HostAssistantRoutinesConfig {
+    fn default() -> Self {
+        Self {
+            morning_brief: HostAssistantRoutinePresetConfig::default(),
+            evening_wrap: default_evening_wrap_preset(),
+        }
+    }
+}
+
 /// Personal-assistant configuration owned by the host operator.
 ///
-/// Grants here apply only to the configured channel assistant identity. They
-/// intentionally live in the host config, not in an agent manifest, because
-/// they also select host-held credentials and side-effect policy.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+/// Personalization, proactive routines, follow-ups, and MCP grants here apply
+/// only to the configured channel assistant identity. They intentionally live
+/// in the host config, not in an agent manifest, because they also select
+/// host-held credentials, delivery policy, and side-effect policy.
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HostAssistantConfig {
     /// Agent identity used on owner channels. When omitted, `farm.entry_agent`
     /// is used if present, otherwise the historic `owner` identity is used.
     #[serde(default)]
     pub agent: Option<String>,
+    /// Owner-only assistant persona. The default is `chief_of_staff`; `none`
+    /// disables persona injection without disabling MCP or host tools.
+    #[serde(default = "default_assistant_persona")]
+    pub persona: String,
+    #[serde(default)]
+    pub owner_name: Option<String>,
+    /// IANA timezone used for prompt rendering, routine cron evaluation, and
+    /// user-visible dates. Examples: `Asia/Kolkata`, `America/New_York`.
+    #[serde(default = "default_owner_timezone")]
+    pub timezone: String,
+    /// Free-form working-hours policy, for example `Mon-Fri 09:00-18:00`.
+    #[serde(default)]
+    pub working_hours: String,
+    #[serde(default)]
+    pub priorities: Vec<String>,
+    #[serde(default)]
+    pub vip_contacts: Vec<String>,
+    /// Additional owner-written standing instructions for the persona.
+    #[serde(default)]
+    pub instructions: String,
+    /// Preferred proactive delivery channel. When unset, running WhatsApp and
+    /// Telegram owner channels share a serialized durable outbox, so exactly
+    /// one running channel delivers each notification.
+    #[serde(default)]
+    pub delivery_channel: Option<HostAssistantDeliveryChannel>,
+    #[serde(default)]
+    pub routines: HostAssistantRoutinesConfig,
     /// MCP servers available to the personal assistant. TOML uses
     /// `[[assistant.mcp]]` entries.
     #[serde(default)]
     pub mcp: Vec<HostMcpGrant>,
+}
+
+impl Default for HostAssistantConfig {
+    fn default() -> Self {
+        Self {
+            agent: None,
+            persona: default_assistant_persona(),
+            owner_name: None,
+            timezone: default_owner_timezone(),
+            working_hours: String::new(),
+            priorities: Vec::new(),
+            vip_contacts: Vec::new(),
+            instructions: String::new(),
+            delivery_channel: None,
+            routines: HostAssistantRoutinesConfig::default(),
+            mcp: Vec::new(),
+        }
+    }
+}
+
+impl HostAssistantConfig {
+    /// Whether any explicit personal-assistant configuration is present. The
+    /// persona default itself does not count: this keeps team/farm deployments
+    /// that never configure `[assistant]` on their legacy shared identity.
+    pub fn owner_features_configured(&self) -> bool {
+        self.agent.is_some()
+            || !self.mcp.is_empty()
+            || self.owner_name.is_some()
+            || self.timezone.trim() != default_owner_timezone()
+            || !self.working_hours.trim().is_empty()
+            || !self.priorities.is_empty()
+            || !self.vip_contacts.is_empty()
+            || !self.instructions.trim().is_empty()
+            || self.delivery_channel.is_some()
+            || self.routines.morning_brief.enabled
+            || self.routines.morning_brief.prompt.is_some()
+            || self.routines.evening_wrap.enabled
+            || self.routines.evening_wrap.prompt.is_some()
+    }
+
+    pub fn persona_enabled(&self) -> bool {
+        !self.persona.trim().eq_ignore_ascii_case("none")
+    }
+
+    pub fn validate_personalization(&self) -> Result<(), String> {
+        if let Some(agent) = self.agent.as_deref() {
+            let agent = agent.trim();
+            if agent.is_empty() {
+                return Err("assistant agent must be non-empty when configured".to_string());
+            }
+            if agent.starts_with("whatsapp-contact-") {
+                return Err(
+                    "assistant agent must not use the reserved whatsapp-contact-* identity namespace"
+                        .to_string(),
+                );
+            }
+        }
+        if !matches!(self.persona.trim(), "chief_of_staff" | "none") {
+            return Err(format!(
+                "assistant persona must be chief_of_staff or none, got {}",
+                self.persona
+            ));
+        }
+        if self.timezone.trim().is_empty() {
+            return Err("assistant timezone must be non-empty".to_string());
+        }
+        validate_routine_time("morning_brief", &self.routines.morning_brief.time)?;
+        validate_routine_time("evening_wrap", &self.routines.evening_wrap.time)?;
+        Ok(())
+    }
+}
+
+fn validate_routine_time(name: &str, value: &str) -> Result<(), String> {
+    let mut parts = value.split(':');
+    let valid = match (parts.next(), parts.next(), parts.next()) {
+        (Some(hour), Some(minute), None) => {
+            hour.len() == 2
+                && minute.len() == 2
+                && hour.bytes().all(|byte| byte.is_ascii_digit())
+                && minute.bytes().all(|byte| byte.is_ascii_digit())
+                && hour.parse::<u32>().is_ok_and(|hour| hour < 24)
+                && minute.parse::<u32>().is_ok_and(|minute| minute < 60)
+        }
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "assistant routine {name} time must be HH:MM, got {value}"
+        ))
+    }
 }
 
 /// Host-controlled MCP access for the personal assistant.
@@ -1270,10 +1517,58 @@ non_owner_allow_bash = true
         grant.validate().expect("assistant grant validates");
         assert!(grant.requires_confirmation("send_gmail_message"));
         assert!(!grant.requires_confirmation("search_gmail_messages"));
+        config
+            .assistant
+            .validate_personalization()
+            .expect("assistant personalization validates");
+        assert_eq!(config.assistant.persona, "chief_of_staff");
+        assert_eq!(config.assistant.timezone, "Asia/Kolkata");
+        assert_eq!(
+            config.assistant.delivery_channel,
+            Some(HostAssistantDeliveryChannel::Telegram)
+        );
+        assert!(config.assistant.routines.morning_brief.enabled);
+        assert!(config.assistant.routines.evening_wrap.enabled);
         assert_eq!(
             config.credentials.store,
             PathBuf::from("../data/assistant/credentials/oauth.json")
         );
+    }
+
+    #[test]
+    fn assistant_delivery_channel_accepts_channel_names() {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            delivery_channel: HostAssistantDeliveryChannel,
+        }
+        let whatsapp: Wrapper =
+            toml::from_str(r#"delivery_channel = "whatsapp""#).expect("whatsapp delivery channel");
+        assert_eq!(
+            whatsapp.delivery_channel,
+            HostAssistantDeliveryChannel::WhatsApp
+        );
+        let telegram: Wrapper =
+            toml::from_str(r#"delivery_channel = "telegram""#).expect("telegram delivery channel");
+        assert_eq!(
+            telegram.delivery_channel,
+            HostAssistantDeliveryChannel::Telegram
+        );
+    }
+
+    #[test]
+    fn assistant_routine_presets_have_distinct_default_times() {
+        let routines: HostAssistantRoutinesConfig = toml::from_str(
+            r#"
+[morning_brief]
+enabled = true
+
+[evening_wrap]
+enabled = true
+"#,
+        )
+        .expect("routine config");
+        assert_eq!(routines.morning_brief.time, "08:00");
+        assert_eq!(routines.evening_wrap.time, "18:00");
     }
 
     #[test]

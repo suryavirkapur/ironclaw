@@ -2,7 +2,8 @@
 
 Ironclaw can give the owner-facing assistant access to mail, calendar, and documents through
 streamable-HTTP MCP servers without putting OAuth tokens in the guest or in the model context.
-The host enforces three separate controls:
+It can also run that assistant as a proactive Chief of Staff with persistent routines and
+follow-up tracking. The host enforces three separate controls for MCP access:
 
 1. an exhaustive per-server tool allowlist in `[[assistant.mcp]]`;
 2. host-held OAuth credentials with automatic access-token refresh;
@@ -26,6 +27,7 @@ user ── Telegram/WhatsApp/WebSocket ── ironclawd ingress
 
 OAuth refresh token ── credentials/oauth.json (0600, host only)
 pending actions ───── credentials/pending-mcp-actions.json (0600, exact arguments, host only)
+routines/follow-ups ─ users/_owner/*.json (0600, atomic host-only stores)
 access tokens ─────── broker memory only, cached until 60 seconds before expiry
 ```
 
@@ -237,6 +239,110 @@ OAuth credential merely by referencing it in its manifest. Choose personal route
 collide with that agent's farm manifest: a manifest route wins a same-id collision, so personal
 `confirm` policy cannot retroactively tighten a route the farm manifest already declares. Use a
 distinct id such as `personal-google-workspace` when both are needed.
+
+## Chief of Staff persona, routines, and follow-ups
+
+`[assistant]` now describes an owner profile as well as MCP grants. A complete example lives in
+[`configs/ironclawd.assistant.toml`](../configs/ironclawd.assistant.toml):
+
+```toml
+[assistant]
+agent = "owner"
+persona = "chief_of_staff"       # use "none" to disable only the persona block
+owner_name = "Owner"
+timezone = "Asia/Kolkata"        # IANA timezone
+working_hours = "Mon-Fri 09:30-18:30"
+priorities = ["protect focused work time", "family and health"]
+vip_contacts = ["Mom", "Priya"]
+instructions = "Keep briefs short and escalate customer or family issues."
+delivery_channel = "telegram"    # optional: "telegram" or "whatsapp"
+
+[assistant.routines.morning_brief]
+enabled = true
+time = "08:00"                   # owner-local HH:MM
+
+[assistant.routines.evening_wrap]
+enabled = true
+time = "18:00"
+```
+
+The persona block is injected by the host only when the active identity is the configured owner
+personal-assistant identity. It is not ordinary memory and is never injected for WhatsApp contacts,
+WhatsApp groups, Cloud API senders, or other farm agents. Those senders continue to use isolated
+`whatsapp-contact-*` (or other non-owner) identities and do not receive owner tools, owner MCP
+grants, owner follow-ups, or proactive owner messages. The block includes the current date,
+weekday, time, and timezone in the owner's IANA timezone and instructs the model to be decisive,
+mobile-first, grounded, confirmation-aware, and loop-closing.
+
+### Agent routines
+
+Routines are durable host-side agent turns, distinct from the guest `schedule_job` tool (which runs
+only a shell command inside a VM). The owner assistant has three additional host tools:
+
+- `routine_create` with `id`, `schedule`, `prompt`, and `description`;
+- `routine_list`;
+- `routine_delete` with `id`.
+
+`schedule` is either a five-field cron expression evaluated in `assistant.timezone` or a one-shot
+ISO time prefixed with `at`, for example `at 2026-12-21T17:00:00`. A timezone-less ISO time is
+interpreted in the owner's timezone; an RFC 3339 offset such as `+05:30` or `Z` is honored exactly.
+Creating an existing user routine id replaces that routine. Ids beginning `assistant-preset-` are
+reserved for configuration presets.
+
+The enabled `[assistant.routines]` entries are synchronized at startup. Both are disabled unless
+configured. Their built-in prompts are operational rather than static text: the morning brief asks
+for today's calendar, conflicts and preparation, important unread mail needing a reply, due
+follow-ups, and a suggested top three; the evening wrap asks what was completed, what remains open,
+tomorrow's first meeting and preparation, and the best first move tomorrow. Set `prompt` on either
+preset to replace the built-in instruction while keeping its schedule.
+
+Persistence and catch-up are deliberate:
+
+- routines live in `<users_root>/_owner/routines.json` and are written atomically with mode `0600`;
+- a one-shot missed while the daemon is down fires once after restart and is prefixed as a late
+  scheduled update when it is more than a minute late;
+- a missed cron backlog collapses to one catch-up run, after which the next occurrence is computed
+  from the current time — the daemon does not replay every missed day or minute;
+- cron times that do not exist during a spring-forward DST transition are skipped; ambiguous
+  fall-back times fire only at their first instant, not twice;
+- routine turns run as the owner personal-assistant identity with the same host tools and personal
+  MCP grants as an interactive owner turn; a still-running routine is not started again
+  concurrently.
+
+A confirm-classified MCP action inside a routine is still not executed. The routine output can only
+prepare the action and show the exact `YES <code>` instruction. A later direct owner channel message
+must confirm it; routine/model output itself is not authorization and is never fed back as ingress.
+
+### Proactive delivery
+
+Routine output is appended to a durable host-wide owner-notification outbox at
+`<users_root>/_owner/notifications.json`. There is no separate sender task. Telegram and linked-
+device WhatsApp channel loops drain that outbox from their existing `background_tick` and send it to
+the owner conversation they already know: the Telegram owner chat or the WhatsApp self-chat. The
+linked-device channel seeds the self-chat from the linked account identity, so proactive output does
+not depend on an active agent turn or a prior inbound message in the current process.
+
+When `delivery_channel` is set, only that owner channel drains the outbox. When it is omitted, the
+running owner channels share one host-wide delivery lock; exactly one channel acknowledges each
+notification, preventing duplicates when both are running. Notifications are acknowledged only after
+the channel accepts the complete message, so a restart or send failure leaves them queued. This is
+an at-least-once delivery boundary: a crash after a successful send but before the acknowledgement
+can produce a repeat, which is preferable to silently losing a reminder. The WhatsApp Cloud API is
+not an owner-delivery channel because every Cloud API sender is isolated as a contact.
+
+### Follow-ups and open loops
+
+The owner assistant also has `followup_add` (`what`, `who`, `due`), `followup_list`,
+`followup_done` (`id`), and `memory_remember` (`text`). Follow-ups are stored in
+`<users_root>/_owner/followups.json`, also atomically with mode `0600`. `due` uses the same
+owner-local/RFC 3339 parsing as one-shot routines. The persona instructs the assistant to record
+clear commitments it notices and durable preferences through `memory_remember`; the host injects a
+compact list of open follow-ups into the owner prompt context. Morning and evening routine prompts
+use `followup_list`, so overdue and today-due loops are surfaced rather than relying on model
+memory.
+
+Use `followup_done` only when a loop is actually closed. The store is per-owner and host-only; it is
+not a shared team task system and is unavailable to contact identities.
 
 ## Confirmation behavior
 

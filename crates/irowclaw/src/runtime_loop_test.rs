@@ -1,7 +1,7 @@
 use super::{
-    artifact_mime_type, artifact_path_requiring_validation, import_host_artifact,
-    is_progress_only_answer, run_with_transport, safe_uploaded_filename, task_result_from_envelope,
-    Runtime,
+    artifact_mime_type, artifact_path_requiring_validation, execute_guest_tool,
+    import_host_artifact, is_progress_only_answer, run_with_transport, safe_uploaded_filename,
+    task_result_from_envelope, Runtime, ToolStep,
 };
 use base64::Engine as _;
 use common::proto::ironclaw::{
@@ -79,6 +79,71 @@ fn future_intent_is_not_a_terminal_delegated_task_answer() {
     assert!(!is_progress_only_answer(
         "Implemented the backend and all 13 tests pass."
     ));
+}
+
+#[tokio::test]
+async fn owner_assistant_tools_are_forwarded_to_the_host() {
+    let (mut host, mut guest) = LocalTransport::pair(16);
+    let root = std::env::temp_dir().join(format!(
+        "irowclaw-owner-tool-forward-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut runtime = Runtime::load_with_brain_root(&root.join("missing.toml"), root.clone())
+        .expect("load runtime");
+    let source = MessageEnvelope {
+        user_id: "owner".to_string(),
+        session_id: "owner-session".to_string(),
+        msg_id: 9,
+        timestamp_ms: 0,
+        cap_token: "token".to_string(),
+        payload: None,
+    };
+    let mut internal_call_id = 7;
+    let guest_call = tokio::spawn(async move {
+        execute_guest_tool(
+            &mut guest,
+            "token",
+            &source,
+            "routine_create",
+            r#"{"id":"call-mom","schedule":"at 2026-12-21T17:00:00","prompt":"Remind me","description":"Call mom"}"#,
+            &mut internal_call_id,
+            &mut runtime,
+        )
+        .await
+    });
+
+    let request = host.recv().await.expect("host recv").expect("request");
+    let Some(message_envelope::Payload::ToolCallRequest(request)) = request.payload else {
+        panic!("expected tool call request");
+    };
+    assert_eq!(request.tool, "routine_create");
+    assert_eq!(request.call_id, 7);
+    host.send(MessageEnvelope {
+        user_id: "owner".to_string(),
+        session_id: "owner-session".to_string(),
+        msg_id: 9,
+        timestamp_ms: 0,
+        cap_token: String::new(),
+        payload: Some(message_envelope::Payload::ToolCallResponse(
+            common::proto::ironclaw::ToolCallResponse {
+                call_id: 7,
+                ok: true,
+                output: r#"{"status":"created"}"#.to_string(),
+            },
+        )),
+    })
+    .await
+    .expect("send host response");
+
+    match guest_call.await.expect("guest call") {
+        ToolStep::Result { ok, output } => {
+            assert!(ok);
+            assert!(output.contains("created"));
+        }
+        ToolStep::Reply(_) => panic!("owner assistant tool must not become a direct reply"),
+    }
+    let _ = std::fs::remove_dir_all(root);
 }
 
 fn envelope(payload: message_envelope::Payload, cap_token: &str, msg_id: u64) -> MessageEnvelope {

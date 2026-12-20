@@ -435,6 +435,11 @@ pub fn lexical_search(
     query: &str,
     limit: usize,
 ) -> Result<Vec<(Chunk, f32)>, MemoryError> {
+    let fts_query = fts_query_from_text(query);
+    if fts_query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query = fts_query.as_str();
     let mut stmt = conn
         .prepare(
             r#"
@@ -1580,7 +1585,9 @@ fn fts_query_from_text(input: &str) -> String {
         .split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '-')
         .filter(|token| token.len() >= 2)
     {
-        terms.push(token.to_lowercase());
+        // Quote every term: FTS5 reads bare `follow-up` as column `follow`
+        // minus `up` and fails with "no such column: up".
+        terms.push(format!("\"{}\"", token.to_lowercase().replace('"', "\"\"")));
     }
     terms.join(" OR ")
 }

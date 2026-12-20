@@ -980,11 +980,90 @@ async fn run_channel_guest_turn<C: Channel + ?Sized>(
     Ok(transcript_output)
 }
 
+fn owner_delivery_channel_selected(
+    config: &common::config::HostConfig,
+    channel_name: &str,
+) -> bool {
+    match config.assistant.delivery_channel {
+        Some(common::config::HostAssistantDeliveryChannel::WhatsApp) => channel_name == "whatsapp",
+        Some(common::config::HostAssistantDeliveryChannel::Telegram) => channel_name == "telegram",
+        None => matches!(channel_name, "whatsapp" | "telegram"),
+    }
+}
+
+fn owner_delivery_conversation<C: Channel + ?Sized>(
+    channel: &C,
+    state: &AppState,
+    sessions: &HashMap<String, Session>,
+) -> Option<String> {
+    if !state.host_config.assistant.owner_features_configured()
+        || !owner_delivery_channel_selected(&state.host_config, channel.name())
+    {
+        return None;
+    }
+    let owner = crate::personal_assistant_agent(&state.host_config);
+    let mut conversations = sessions
+        .values()
+        .filter(|session| session.user_id == owner)
+        .map(|session| session.conversation_id.clone())
+        .collect::<Vec<_>>();
+    conversations.sort();
+    conversations.dedup();
+    conversations.into_iter().next()
+}
+
+async fn drain_owner_notifications<C: Channel + ?Sized>(
+    channel: &C,
+    state: &AppState,
+    session: &mut Session,
+) -> Result<(), IronclawError> {
+    // Only one owner channel drains at a time. Notifications are removed only
+    // after the channel accepts the complete (possibly chunked) message, so a
+    // restart or send failure leaves them durable in the host-only outbox.
+    let _delivery_permit = state.owner_notifications.delivery_permit().await;
+    let pending = state
+        .owner_notifications
+        .pending()
+        .map_err(IronclawError::new)?;
+    for notification in pending {
+        send_channel_text(channel, &session.conversation_id, &notification.text, None).await?;
+        state
+            .owner_notifications
+            .acknowledge(&notification.id)
+            .map_err(IronclawError::new)?;
+        // Keep proactive output in the owner conversation history so a later
+        // reply has context. This is assistant output only; it never passes
+        // through the user-ingress confirmation hook.
+        if let Err(err) =
+            session.append_assistant_message(&notification.text, now_ms().unwrap_or(0))
+        {
+            tracing::warn!(
+                "{} owner notification transcript append failed: {err}",
+                channel.name()
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn drain_channel_background_events<C: Channel + ?Sized>(
     channel: &C,
     state: &AppState,
     sessions: &mut HashMap<String, Session>,
 ) -> Result<(), IronclawError> {
+    if let Some(conversation_id) = owner_delivery_conversation(channel, state, sessions) {
+        if let Some(session) = sessions.get_mut(&conversation_id) {
+            // Owner delivery is durable and retried on later ticks. Do not let a
+            // transient owner-channel failure starve ordinary guest background
+            // events for every conversation on this channel.
+            if let Err(err) = drain_owner_notifications(channel, state, session).await {
+                tracing::warn!(
+                    "{} owner notification delivery failed; will retry: {err}",
+                    channel.name()
+                );
+            }
+        }
+    }
     for session in sessions.values_mut() {
         if channel_guest_transport_supported(state) && session.transport.is_none() {
             maybe_restore_channel_transport(state, channel.name(), session).await;
@@ -1418,18 +1497,31 @@ mod tests {
 
     type SentMessages = std::sync::Arc<std::sync::Mutex<Vec<(String, String, Option<String>)>>>;
 
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct RecordingChannel {
+        name: &'static str,
         sent: SentMessages,
         artifacts: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
         typing: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
         legacy_transcript: Option<std::path::PathBuf>,
     }
 
+    impl Default for RecordingChannel {
+        fn default() -> Self {
+            Self {
+                name: "mock",
+                sent: SentMessages::default(),
+                artifacts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                typing: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                legacy_transcript: None,
+            }
+        }
+    }
+
     #[async_trait::async_trait]
     impl Channel for RecordingChannel {
         fn name(&self) -> &'static str {
-            "mock"
+            self.name
         }
 
         fn max_message_len(&self) -> usize {
@@ -1488,6 +1580,148 @@ mod tests {
         fn is_allowed(&self, _sender_id: &str) -> bool {
             true
         }
+    }
+
+    fn owner_delivery_test_state(
+        directory: &std::path::Path,
+        delivery_channel: Option<common::config::HostAssistantDeliveryChannel>,
+    ) -> AppState {
+        std::env::set_var("OPENAI_API_KEY", "channel-test-api-key");
+        let mut config = common::config::HostConfig::default_for_local(directory.join("users"));
+        config.execution_mode = common::config::HostExecutionMode::HostOnly;
+        config.credentials.store = directory.join("credentials").join("oauth.json");
+        config.assistant.agent = Some("owner".to_string());
+        config.assistant.delivery_channel = delivery_channel;
+        AppState::new(config).expect("app state")
+    }
+
+    fn owner_session(directory: &std::path::Path, user_id: &str) -> Session {
+        Session::load(
+            "self-chat",
+            user_id,
+            &format!("whatsapp-self-chat-{user_id}"),
+            user_id,
+            directory.join(format!("{user_id}-transcript.json")),
+        )
+        .expect("session")
+    }
+
+    #[tokio::test]
+    async fn owner_notification_queue_drains_to_owner_conversation() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = owner_delivery_test_state(temp.path(), None);
+        state
+            .owner_notifications
+            .enqueue("brief", "routine:test", 1)
+            .expect("enqueue");
+        let session = owner_session(temp.path(), "owner");
+        let conversation_id = session.conversation_id.clone();
+        let mut sessions = HashMap::from([(conversation_id, session)]);
+        let channel = RecordingChannel {
+            name: "whatsapp",
+            ..Default::default()
+        };
+        let sent = channel.sent.clone();
+
+        drain_channel_background_events(&channel, &state, &mut sessions)
+            .await
+            .expect("drain owner notifications");
+
+        let sent = sent.lock().expect("sent lock");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "self-chat");
+        assert_eq!(sent[0].1, "brief");
+        drop(sent);
+        let transcript = crate::channel::session::load_channel_transcript(
+            &sessions
+                .values()
+                .next()
+                .expect("owner session")
+                .transcript_path,
+        )
+        .expect("owner transcript");
+        assert!(transcript
+            .messages
+            .iter()
+            .any(|message| message.role == "assistant" && message.text == "brief"));
+        assert!(state
+            .owner_notifications
+            .pending()
+            .expect("pending")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn owner_notifications_never_drain_to_contact_sessions() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = owner_delivery_test_state(temp.path(), None);
+        state
+            .owner_notifications
+            .enqueue("brief", "routine:test", 1)
+            .expect("enqueue");
+        let session = owner_session(temp.path(), "whatsapp-contact-15551234567");
+        let conversation_id = session.conversation_id.clone();
+        let mut sessions = HashMap::from([(conversation_id, session)]);
+        let channel = RecordingChannel {
+            name: "whatsapp",
+            ..Default::default()
+        };
+        let sent = channel.sent.clone();
+
+        drain_channel_background_events(&channel, &state, &mut sessions)
+            .await
+            .expect("drain without owner target");
+
+        assert!(sent.lock().expect("sent lock").is_empty());
+        assert_eq!(
+            state.owner_notifications.pending().expect("pending").len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_delivery_channel_selects_owner_channel() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = owner_delivery_test_state(
+            temp.path(),
+            Some(common::config::HostAssistantDeliveryChannel::Telegram),
+        );
+        state
+            .owner_notifications
+            .enqueue("brief", "routine:test", 1)
+            .expect("enqueue");
+        let session = owner_session(temp.path(), "owner");
+        let conversation_id = session.conversation_id.clone();
+        let mut sessions = HashMap::from([(conversation_id, session)]);
+
+        let whatsapp = RecordingChannel {
+            name: "whatsapp",
+            ..Default::default()
+        };
+        drain_channel_background_events(&whatsapp, &state, &mut sessions)
+            .await
+            .expect("non-selected drain");
+        assert!(whatsapp.sent.lock().expect("sent lock").is_empty());
+        assert_eq!(
+            state.owner_notifications.pending().expect("pending").len(),
+            1
+        );
+
+        let telegram = RecordingChannel {
+            name: "telegram",
+            ..Default::default()
+        };
+        drain_channel_background_events(&telegram, &state, &mut sessions)
+            .await
+            .expect("selected drain");
+        let sent = telegram.sent.lock().expect("sent lock");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, "brief");
+        assert!(state
+            .owner_notifications
+            .pending()
+            .expect("pending")
+            .is_empty());
     }
 
     #[tokio::test]

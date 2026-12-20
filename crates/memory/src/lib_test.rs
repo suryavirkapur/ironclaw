@@ -170,3 +170,33 @@ fn markdown_chunking_preserves_heading_hierarchy() {
     assert!(headings.iter().any(|h| h.contains("root > child")));
     assert!(headings.iter().any(|h| h.contains("root > child > leaf")));
 }
+
+#[test]
+fn hyphenated_and_quoted_queries_do_not_break_fts() {
+    let conn = Connection::open_in_memory().expect("open memory db");
+    initialize_schema(&conn).expect("init schema");
+    upsert_memory(
+        &conn,
+        10,
+        &NewMemory {
+            user_id: "owner".to_string(),
+            importance: 50,
+            pinned: false,
+            kind: "fact".to_string(),
+            text: "send the follow-up to the landlord".to_string(),
+            tags_json: "[]".to_string(),
+            source_json: "{}".to_string(),
+        },
+    )
+    .expect("upsert");
+    for query in [
+        "any follow-up for the landlord?",
+        "say \"hi\" to e-mail co-workers",
+        "column:up NEAR(x) -- AND OR NOT *",
+    ] {
+        retrieve_memories(&conn, "owner", query, 10, 100).expect("retrieve must not error");
+        hybrid_search(&conn, query, 5, &cfg()).expect("hybrid search must not error");
+    }
+    let found = retrieve_memories(&conn, "owner", "follow-up", 10, 100).expect("retrieve");
+    assert!(found.iter().any(|item| item.memory.text.contains("landlord")));
+}
