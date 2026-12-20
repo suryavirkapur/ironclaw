@@ -574,7 +574,10 @@ mod tests {
             allowlist: vec!["1555".to_string()],
             ..Default::default()
         };
-        assert_eq!(admit_message(&prefix_only, &msg, Some(&own_pn()), None), None);
+        assert_eq!(
+            admit_message(&prefix_only, &msg, Some(&own_pn()), None),
+            None
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@ thiserror = "*"
 tokio = { version = "*", features = ["sync", "io-util", "net", "time"] }
 tracing = "*"
 tracing-subscriber = { version = "*", features = ["env-filter", "fmt"] }
+url = "=2.5.8"
 znskr-firecracker = { git = "https://github.com/suryavirkapur/znskr-firecracker", optional = true }
 
 [build-dependencies]
@@ -23,6 +24,7 @@ protoc-bin-vendored = "*"
 
 [dev-dependencies]
 toml = "*"
+tokio = { version = "*", features = ["macros", "rt"] }
 
 [features]
 firecracker = ["znskr-firecracker"]

@@ -1,0 +1,111 @@
+# Personal-assistant example: Telegram owner channel plus Gmail/Calendar MCP.
+# No OAuth tokens or API keys belong in this file. Start the MCP server and run
+# `ironclawd --config configs/ironclawd.assistant.toml auth connect ...` first;
+# see docs/personal_assistant_mcp.md.
+execution_mode = "guest_tools"
+idle_timeout_minutes = 10
+log_level = "info"
+
+[server]
+bind = "127.0.0.1"
+port = 9938
+
+[ui]
+mount = "/ui"
+index_file = "index.html"
+
+[storage]
+users_root = "../data/assistant/users"
+
+[llm]
+model = "minimax/minimax-m2.5"
+base_url = "https://openrouter.ai/api/v1"
+api = "chat_completions"
+
+[firecracker]
+enabled = true
+kernel_path = "../kernels/firecracker/vmlinux-6.1.155.bin"
+rootfs_path = "../rootfs/build/ubuntu-24.04.ext4"
+api_socket_dir = "/tmp/ironclaw-assistant/fc"
+vsock_uds_dir = "/tmp/ironclaw-assistant/vsock"
+vsock_port = 5000
+vcpus = 2
+memory_mib = 2048
+disk_quota_mb = 512
+
+[assistant]
+# Keep this identity aligned across Telegram, WhatsApp, and websocket sessions.
+agent = "owner"
+
+# Example uses the self-hosted Google Workspace MCP server documented in
+# docs/personal_assistant_mcp.md. HTTP is accepted here only because this is a
+# loopback endpoint; use HTTPS for any non-loopback MCP server.
+[[assistant.mcp]]
+id = "google-workspace"
+server = "http://127.0.0.1:8000/mcp"
+protocol_version = "2025-06-18"
+credential = "google-workspace"
+scopes = [
+  "openid",
+  "email",
+  "profile",
+  "https://www.googleapis.com/auth/gmail.readonly",
+  "https://www.googleapis.com/auth/gmail.compose",
+  "https://www.googleapis.com/auth/gmail.send",
+  "https://www.googleapis.com/auth/calendar.readonly",
+  "https://www.googleapis.com/auth/calendar.events",
+]
+data_classes = ["mail", "calendar"]
+tools = [
+  "search_gmail_messages",
+  "get_gmail_message_content",
+  "get_gmail_thread_content",
+  "list_gmail_labels",
+  "draft_gmail_message",
+  "send_gmail_message",
+  "list_calendars",
+  "get_events",
+  "query_freebusy",
+  "manage_event",
+]
+read_only = [
+  "search_gmail_messages",
+  "get_gmail_message_content",
+  "get_gmail_thread_content",
+  "list_gmail_labels",
+  "list_calendars",
+  "get_events",
+  "query_freebusy",
+]
+# Side effects never execute directly. The model must show the action and the
+# user must reply YES <code> in the channel.
+confirm = ["draft_gmail_message", "send_gmail_message", "manage_event"]
+
+[credentials]
+# Relative to this config file after startup path resolution. Written 0600.
+store = "../data/assistant/credentials/oauth.json"
+
+[security]
+allowed_channels = ["telegram", "websocket"]
+
+[security.network]
+allowed_domains = []
+
+[daemon]
+pid_file = "/tmp/ironclaw-assistant/ironclawd.pid"
+log_file = "/tmp/ironclaw-assistant/ironclawd.log"
+graceful_timeout_ms = 5000
+log_rotate_keep = 5
+log_rotate_max_bytes = 10485760
+
+[telegram]
+enabled = true
+poll_timeout_seconds = 2
+
+[whatsapp]
+enabled = false
+session_dir = "../data/assistant/whatsapp"
+auth_method = "md5"
+qr_timeout_ms = 600000
+self_chat_enabled = true
+allowlist = []

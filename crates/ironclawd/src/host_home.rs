@@ -53,6 +53,11 @@ enabled = false
 manifests_dir = "agents"
 public_base_url = "http://127.0.0.1:9938"
 
+[credentials]
+store = "credentials/oauth.json"
+
+[assistant]
+
 [security]
 allowed_channels = ["websocket"]
 
