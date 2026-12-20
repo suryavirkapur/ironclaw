@@ -539,6 +539,7 @@ mod tests {
         let assistant = HostAssistantConfig {
             agent: Some("assistant".to_string()),
             mcp: vec![personal_grant(server)],
+            ..Default::default()
         };
         McpGateway::new(
             Arc::new(FarmRegistry::default()),
@@ -622,6 +623,7 @@ tools = ["search_messages"]
         let assistant = HostAssistantConfig {
             agent: Some("assistant".to_string()),
             mcp: vec![personal_grant("https://mcp.example.com/personal")],
+            ..Default::default()
         };
         let directory = tempfile::tempdir().expect("tempdir");
         let gateway = McpGateway::new(
@@ -701,6 +703,7 @@ tools = ["search_messages"]
         let assistant = HostAssistantConfig {
             agent: Some("assistant".to_string()),
             mcp: vec![personal_grant("http://127.0.0.1:1/mcp")],
+            ..Default::default()
         };
         let mut config = HostFarmConfig::default();
         config
@@ -858,6 +861,7 @@ tools = ["search_messages"]
         let assistant = HostAssistantConfig {
             agent: Some("assistant".to_string()),
             mcp: vec![personal_grant(&mcp_endpoint)],
+            ..Default::default()
         };
         let gateway = McpGateway::new(
             Arc::new(FarmRegistry::default()),

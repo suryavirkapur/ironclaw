@@ -230,6 +230,7 @@ mod tests {
             HostAssistantConfig {
                 agent: Some("assistant".to_string()),
                 mcp: vec![grant],
+                ..Default::default()
             },
             CredentialBroker::open(&oauth_dir.path().join("oauth.json")).expect("broker"),
         )

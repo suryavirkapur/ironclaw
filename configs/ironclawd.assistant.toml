@@ -36,6 +36,30 @@ disk_quota_mb = 512
 [assistant]
 # Keep this identity aligned across Telegram, WhatsApp, and websocket sessions.
 agent = "owner"
+persona = "chief_of_staff"
+owner_name = "Owner"
+timezone = "Asia/Kolkata"
+working_hours = "Mon-Fri 09:30-18:30"
+priorities = [
+  "protect focused work time",
+  "family and health before routine meetings",
+  "reply quickly to customers and investors",
+]
+vip_contacts = ["Mom", "Priya", "core-team@example.com"]
+instructions = "Keep routine briefs under eight bullets. Escalate customer, legal, health, and family issues immediately. Prefer drafts over sending mail directly."
+# Proactive routine output goes to this owner channel. Omit the key to let
+# whichever owner channel is running drain the durable notification queue.
+delivery_channel = "telegram"
+
+[assistant.routines.morning_brief]
+enabled = true
+time = "08:00"
+# prompt = "Optional replacement for the built-in morning-brief prompt."
+
+[assistant.routines.evening_wrap]
+enabled = true
+time = "18:00"
+# prompt = "Optional replacement for the built-in evening-wrap prompt."
 
 # Example uses the self-hosted Google Workspace MCP server documented in
 # docs/personal_assistant_mcp.md. HTTP is accepted here only because this is a

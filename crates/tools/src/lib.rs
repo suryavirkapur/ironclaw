@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 pub use browser::{BraveSearchCredentials, BrowserTool, BrowserToolConfig};
-pub use catalog::{builtin_tool_names, tool_spec, ToolSpec};
+pub use catalog::{
+    builtin_tool_names, is_owner_assistant_tool, tool_spec, ToolSpec, OWNER_ASSISTANT_TOOL_NAMES,
+};
 
 const BROWSER_MAX_OUTPUT_CHARS: usize = 50_000;
 const DEFAULT_BROWSER_SESSION: &str = "ironclaw";

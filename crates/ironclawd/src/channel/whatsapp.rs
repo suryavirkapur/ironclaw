@@ -193,12 +193,30 @@ impl Channel for WhatsAppChannel {
         let user_id = crate::whatsapp_default_agent(&state.host_config);
         let own_pn = self.client.get_pn().await;
         let own_lid = self.client.get_lid().await;
-        seeded_whatsapp_conversation_ids(&state.host_config.storage.users_root, &user_id)
-            .into_iter()
-            .filter(|jid| {
-                seeded_conversation_is_allowed(&self.config, jid, own_pn.as_ref(), own_lid.as_ref())
-            })
-            .collect()
+        let mut conversations =
+            seeded_whatsapp_conversation_ids(&state.host_config.storage.users_root, &user_id)
+                .into_iter()
+                .filter(|jid| {
+                    seeded_conversation_is_allowed(
+                        &self.config,
+                        jid,
+                        own_pn.as_ref(),
+                        own_lid.as_ref(),
+                    )
+                })
+                .collect::<Vec<_>>();
+        // Proactive owner delivery must work even before the first inbound
+        // assistant message has created a transcript. The owner's linked-device
+        // identity is itself a direct-chat JID, so seed it as the self-chat when
+        // self-chat access is enabled.
+        if self.config.self_chat_enabled {
+            if let Some(own_jid) = own_pn.as_ref().or(own_lid.as_ref()) {
+                conversations.push(own_jid.to_non_ad().to_string());
+            }
+        }
+        conversations.sort();
+        conversations.dedup();
+        conversations
     }
 
     fn runtime_id(&self, _conversation_id: &str, _user_id: &str, session_id: &str) -> String {

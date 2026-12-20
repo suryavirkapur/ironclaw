@@ -17,6 +17,23 @@ impl ToolSpec {
     }
 }
 
+/// Host-only tools for the owner's personal assistant. They appear in the
+/// shared catalog because host and guest runtimes both need their schemas, but
+/// execution always happens on the host behind the owner-identity check.
+pub const OWNER_ASSISTANT_TOOL_NAMES: [&str; 7] = [
+    "routine_create",
+    "routine_list",
+    "routine_delete",
+    "followup_add",
+    "followup_list",
+    "followup_done",
+    "memory_remember",
+];
+
+pub fn is_owner_assistant_tool(name: &str) -> bool {
+    OWNER_ASSISTANT_TOOL_NAMES.contains(&name)
+}
+
 pub fn builtin_tool_names(allow_file: bool, allow_bash: bool, allow_browser: bool) -> Vec<String> {
     let mut names = [
         "code_exec",
@@ -152,6 +169,49 @@ pub fn tool_spec(name: &str) -> ToolSpec {
                 &["action"],
             ),
         ),
+        "routine_create" => (
+            "Create or replace a persistent owner routine. Use a 5-field cron schedule interpreted in the owner timezone, or `at <ISO time>` for a one-shot reminder.",
+            object(
+                json!({
+                    "id": {"type": "string"},
+                    "schedule": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "description": {"type": "string"}
+                }),
+                &["id", "schedule", "prompt", "description"],
+            ),
+        ),
+        "routine_list" => (
+            "List persistent owner routines and their next runs.",
+            object(json!({}), &[]),
+        ),
+        "routine_delete" => (
+            "Delete a persistent owner routine by id.",
+            object(json!({"id": {"type": "string"}}), &["id"]),
+        ),
+        "followup_add" => (
+            "Track an owner commitment or follow-up with what, who, and an ISO due time in the owner timezone.",
+            object(
+                json!({
+                    "what": {"type": "string"},
+                    "who": {"type": "string"},
+                    "due": {"type": "string"}
+                }),
+                &["what", "who", "due"],
+            ),
+        ),
+        "followup_list" => (
+            "List owner follow-ups, open by default or including completed items when include_done is true.",
+            object(json!({"include_done": {"type": "boolean"}}), &[]),
+        ),
+        "followup_done" => (
+            "Mark an owner follow-up complete by id.",
+            object(json!({"id": {"type": "string"}}), &["id"]),
+        ),
+        "memory_remember" => (
+            "Remember a durable owner preference, constraint, person, or recurring decision in the owner memory store.",
+            object(json!({"text": {"type": "string"}}), &["text"]),
+        ),
         "mcp_call" => (
             "Call one MCP tool explicitly granted to this agent. Credentials remain on the host.",
             object(
@@ -245,6 +305,13 @@ mod tests {
             "share_artifact",
             "browser",
             "browser_action",
+            "routine_create",
+            "routine_list",
+            "routine_delete",
+            "followup_add",
+            "followup_list",
+            "followup_done",
+            "memory_remember",
             "mcp_call",
             "delegate_task",
             "await_task",

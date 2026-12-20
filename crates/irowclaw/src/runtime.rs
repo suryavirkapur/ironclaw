@@ -1533,6 +1533,9 @@ async fn execute_guest_tool<T: Transport>(
         "weather" | "mcp_call" | "delegate_task" | "await_task" => {
             request_host_tool(transport, cap_token, source, tool, input, internal_call_id).await
         }
+        _ if tools::is_owner_assistant_tool(tool) => {
+            request_host_tool(transport, cap_token, source, tool, input, internal_call_id).await
+        }
         _ => {
             let result = runtime.execute_tool_checked(tool, input);
             return ToolStep::Result {
