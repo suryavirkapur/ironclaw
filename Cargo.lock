@@ -4958,8 +4958,6 @@ dependencies = [
 [[package]]
 name = "wacore"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c38f75041655201a01725a43d99da2f258de6e9e17033b167f99d458070c4f1"
 dependencies = [
  "aes",
  "aes-gcm",

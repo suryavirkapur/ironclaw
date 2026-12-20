@@ -18,3 +18,9 @@ resolver = "2"
 version = "0.10.0"
 edition = "2021"
 license = "unlicense"
+
+# Local fix for wacore 0.2.0 (used by whatsapp-rust 0.2.0): DMs from a linked
+# device tried to encrypt to that device itself and failed with 400. Remove
+# once whatsapp-rust is upgraded to >= 0.8. See third_party/wacore-0.2.0/src/send.rs.
+[patch.crates-io]
+wacore = { path = "third_party/wacore-0.2.0" }
