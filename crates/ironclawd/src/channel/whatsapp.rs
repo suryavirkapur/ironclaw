@@ -19,6 +19,8 @@ pub(crate) struct WhatsAppChannel {
     /// User keys (phone number and LID) of the linked account, used to tell the
     /// owner's self-chat apart from contacts. Empty until the client reports them.
     own_user_keys: std::sync::Mutex<Vec<String>>,
+    /// Conversations opened by one of `whatsapp.owner_numbers`.
+    owner_conversations: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl WhatsAppChannel {
@@ -37,6 +39,7 @@ impl WhatsAppChannel {
             rx,
             config,
             own_user_keys: std::sync::Mutex::new(Vec::new()),
+            owner_conversations: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -116,6 +119,11 @@ impl Channel for WhatsAppChannel {
     async fn recv(&mut self) -> Option<IncomingMessage> {
         let incoming = self.rx.recv().await?;
         self.refresh_own_user_keys().await;
+        if incoming.from_owner {
+            if let Ok(mut owners) = self.owner_conversations.lock() {
+                owners.insert(incoming.sender_jid.clone());
+            }
+        }
         let inbound_reply_context = incoming
             .quoted_text
             .as_deref()
@@ -177,11 +185,13 @@ impl Channel for WhatsAppChannel {
     fn initial_user_id(&self, state: &crate::AppState, conversation_id: &str) -> String {
         // The owner's self-chat gets the personal assistant; allowlisted contacts
         // and groups get their own identity once personal MCP grants exist.
-        crate::whatsapp_channel_agent(
-            &state.host_config,
-            conversation_id,
-            self.is_self_chat(conversation_id),
-        )
+        let is_owner_chat = self.is_self_chat(conversation_id)
+            || self
+                .owner_conversations
+                .lock()
+                .map(|owners| owners.contains(conversation_id))
+                .unwrap_or(false);
+        crate::whatsapp_channel_agent(&state.host_config, conversation_id, is_owner_chat)
     }
 
     fn session_id(&self, conversation_id: &str, user_id: &str) -> String {

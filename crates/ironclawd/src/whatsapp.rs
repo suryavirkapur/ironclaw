@@ -41,6 +41,8 @@ pub struct IncomingWhatsAppMessage {
     pub quoted_text: Option<String>,
     /// Representation of this incoming message to embed when the bot quote-replies to it.
     pub quote_text: Option<String>,
+    /// Direct message from one of `whatsapp.owner_numbers`.
+    pub from_owner: bool,
 }
 
 /// IDs of messages this bot sent recently, so they are never fed back in.
@@ -296,6 +298,7 @@ pub async fn start_whatsapp_bot(
                             upload,
                             quoted_text,
                             quote_text,
+                            from_owner: is_owner_sender(&filter_config, info),
                         };
                         if tx.send(incoming).await.is_err() {
                             tracing::warn!("whatsapp message channel closed");
@@ -864,11 +867,9 @@ pub fn admit_message(
     }
 
     let candidates = [Some(&source.sender), source.sender_alt.as_ref()];
-    if candidates
-        .into_iter()
-        .flatten()
-        .any(|jid| is_allowlisted(config, jid.user_base()))
-    {
+    if candidates.into_iter().flatten().any(|jid| {
+        is_allowlisted(config, jid.user_base()) || is_owner_number(config, jid.user_base())
+    }) {
         return Some(chat.to_non_ad().to_string());
     }
     tracing::debug!(
@@ -923,6 +924,28 @@ fn jid_or_user_matches_owner(value: &str, own_pn: Option<&Jid>, own_lid: Option<
 
 /// Exact match of a JID user part against the allowlist. Entries may be
 /// phone numbers in any common format ("+1 555-123-4567") or LID user ids.
+pub(crate) fn is_owner_number(config: &HostWhatsAppConfig, user: &str) -> bool {
+    let user = normalize_number(user);
+    !user.is_empty()
+        && config
+            .owner_numbers
+            .iter()
+            .any(|owner| normalize_number(owner) == user)
+}
+
+/// True for a direct (non-group) message sent by one of the owner's other
+/// numbers. Checks both the phone-number and LID forms of the sender.
+pub(crate) fn is_owner_sender(config: &HostWhatsAppConfig, info: &MessageInfo) -> bool {
+    let source = &info.source;
+    if source.is_from_me || source.is_group || source.chat.is_group() {
+        return false;
+    }
+    [Some(&source.sender), source.sender_alt.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|jid| is_owner_number(config, jid.user_base()))
+}
+
 pub(crate) fn is_allowlisted(config: &HostWhatsAppConfig, user: &str) -> bool {
     let user = normalize_number(user);
     !user.is_empty()
@@ -1527,6 +1550,49 @@ mod tests {
         };
         assert_eq!(
             admit_message(&config, &text_message("hello"), &msg, Some(&own_pn()), None),
+            None
+        );
+    }
+
+    #[test]
+    fn owner_numbers_are_admitted_and_marked_as_owner() {
+        let config = HostWhatsAppConfig {
+            owner_numbers: vec!["+44 7700 900123".to_string()],
+            ..Default::default()
+        };
+        let owner_dm = info(
+            "447700900123@s.whatsapp.net",
+            "447700900123@s.whatsapp.net",
+            false,
+            false,
+        );
+        assert_eq!(
+            admit_message(
+                &config,
+                &text_message("hello"),
+                &owner_dm,
+                Some(&own_pn()),
+                None
+            ),
+            Some("447700900123@s.whatsapp.net".to_string())
+        );
+        assert!(is_owner_sender(&config, &owner_dm));
+
+        let stranger = info(
+            "15551234567@s.whatsapp.net",
+            "15551234567@s.whatsapp.net",
+            false,
+            false,
+        );
+        assert!(!is_owner_sender(&config, &stranger));
+        assert_eq!(
+            admit_message(
+                &config,
+                &text_message("hello"),
+                &stranger,
+                Some(&own_pn()),
+                None
+            ),
             None
         );
     }

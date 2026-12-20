@@ -228,6 +228,10 @@ pub struct HostWhatsAppConfig {
     /// country code. `WHATSAPP_PAIR_PHONE` overrides it.
     #[serde(default)]
     pub pair_phone_number: Option<String>,
+    /// The owner's other WhatsApp numbers. Their direct messages are admitted
+    /// and get the personal-assistant identity, exactly like the self-chat.
+    #[serde(default)]
+    pub owner_numbers: Vec<String>,
     #[serde(default)]
     pub phone_number_id: Option<String>,
     #[serde(default = "default_whatsapp_graph_api_version")]
@@ -336,6 +340,7 @@ impl Default for HostWhatsAppConfig {
             allowlist: vec![],
             self_chat_enabled: default_whatsapp_self_chat(),
             pair_phone_number: None,
+            owner_numbers: vec![],
             groups: vec![],
             require_mention: default_whatsapp_require_mention(),
             max_media_bytes: default_whatsapp_max_media_bytes(),
