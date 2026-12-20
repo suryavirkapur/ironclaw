@@ -13,7 +13,7 @@ else
     --env POSTGRES_DB=ironclaw_analytics \
     --env POSTGRES_PASSWORD=admin-demo \
     --mount \
-      "type=bind,src=$(pwd)/tests/fixtures/analyst-sales.sql,dst=/docker-entrypoint-initdb.d/analyst-sales.sql,readonly" \
+      "type=bind,src=$(pwd)/examples/fixtures/analyst-sales.sql,dst=/docker-entrypoint-initdb.d/analyst-sales.sql,readonly" \
     postgres:16-alpine >/dev/null
 fi
 

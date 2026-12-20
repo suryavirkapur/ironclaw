@@ -35,7 +35,7 @@ disk_quota_mb = 512
 
 [farm]
 enabled = true
-manifests_dir = "../demos/engineering-team/agents"
+manifests_dir = "../examples/engineering-team/agents"
 public_base_url = "http://127.0.0.1:9938"
 entry_agent = "product-manager"
 

@@ -38,7 +38,7 @@ MCP manifests name logical credentials, never secret values. The host resolves e
 through `farm.mcp_credential_env` immediately before an MCP request and keeps the resulting bearer
 token outside the guest VM and task payloads.
 
-The included `agents/*.agent.toml` files form a small example organization.
+The included `examples/agents/*.agent.toml` files form a small example organization.
 
 ## Per-agent memory
 

@@ -11,7 +11,7 @@ a chart, and publishes the result.
 ./scripts/start-analyst-postgres.sh
 ```
 
-This starts PostgreSQL 16 on host port `55432`, loads `tests/fixtures/analyst-sales.sql`,
+This starts PostgreSQL 16 on host port `55432`, loads `examples/fixtures/analyst-sales.sql`,
 and creates the login `analyst` with password `analyst-demo`. The role can read the demo
 sales table but cannot create or mutate tables. The Firecracker guest reaches the host TAP
 gateway at `172.16.0.1`.

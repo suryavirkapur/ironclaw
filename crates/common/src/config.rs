@@ -1243,7 +1243,7 @@ non_owner_allow_bash = true
         );
         assert_eq!(
             config.farm.manifests_dir,
-            PathBuf::from("/opt/ironclaw/../demos/engineering-team/agents")
+            PathBuf::from("/opt/ironclaw/../examples/engineering-team/agents")
         );
         assert_eq!(
             config.firecracker.kernel_path,

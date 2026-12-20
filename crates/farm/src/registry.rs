@@ -413,7 +413,7 @@ description = "Do work"
 
     #[test]
     fn bundled_example_organization_is_valid() {
-        let manifests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../agents");
+        let manifests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/agents");
         let registry = FarmRegistry::load_dir(&manifests).unwrap();
         assert_eq!(registry.agents().count(), 5);
         assert!(registry
@@ -426,7 +426,7 @@ description = "Do work"
     #[test]
     fn engineering_team_demo_is_valid() {
         let manifests =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demos/engineering-team/agents");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/engineering-team/agents");
         let registry = FarmRegistry::load_dir(&manifests).unwrap();
         assert_eq!(registry.agents().count(), 5);
         let lead_capabilities = registry.capabilities_for("engineering-lead").unwrap();

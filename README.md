@@ -140,7 +140,7 @@ ironclawd --config configs/ironclawd.farm.toml
 ./scripts/run-engineering-team-demo.sh
 ```
 
-Walkthrough: [demos/engineering-team/README.md](demos/engineering-team/README.md).
+Walkthrough: [examples/engineering-team/README.md](examples/engineering-team/README.md).
 Control plane: [docs/agent-farm.md](docs/agent-farm.md). Telegram:
 [docs/telegram_setup.md](docs/telegram_setup.md). CLI flags: [docs/cli.md](docs/cli.md).
 
@@ -185,6 +185,30 @@ ironclaw_run(input_ptr: i32, input_len: i32) -> i64
 
 MCP (`mcp_call`) and other agents (`delegate_task` / `await_task`) stay
 host-mediated.
+
+## Repository layout
+
+```
+crates/           Rust workspace
+  ironclawd/      host daemon: channels, agent loop, MCP gateway, microVM lifecycle
+  irowclaw/       guest runtime inside the Firecracker microVM
+  common/         config, protocol (protobuf over vsock), shared types
+  tools/          built-in guest tools (bash, files, browser, code exec)
+  channels/       Telegram / WhatsApp Cloud webhook parsing
+  farm/           multi-agent farm: manifests, registry, marketplace
+  memory/ security/ heartbeat/ ironclaw-cli/
+core-agent-memory/  standalone agent memory engine (separate workspace)
+configs/          example ironclawd / irowclaw configs
+examples/         sample agent organisations, engineering-team demo, fixtures
+docs/             guides, spec, changelog
+rootfs/ kernels/  guest image sources (build output is git-ignored)
+scripts/          build, smoke-test and demo scripts
+ui/               web dashboard served by ironclawd
+third_party/      vendored crate patches
+```
+
+The thesis version of IronClaw (report, paper, experiments) is the
+[`thesis-v1.0` release](https://github.com/suryavirkapur/ironclaw/releases/tag/thesis-v1.0).
 
 ## Tests
 

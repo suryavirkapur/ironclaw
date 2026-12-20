@@ -4842,7 +4842,7 @@ __________
     #[test]
     fn organization_context_names_team_and_authorized_routes() {
         let agents_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../demos/engineering-team/agents");
+            .join("../../examples/engineering-team/agents");
         let registry = farm::FarmRegistry::load_dir(&agents_dir).unwrap();
         let context = agent_organization_context(&registry, "engineering-lead");
         assert!(context.contains("You are Ravi (Engineering Lead)"));
@@ -4854,7 +4854,7 @@ __________
 
     #[test]
     fn agent_context_exposes_skills_and_mcp_routes() {
-        let agents_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agents");
+        let agents_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/agents");
         let registry = farm::FarmRegistry::load_dir(&agents_dir).unwrap();
         let context = agent_organization_context(&registry, "cfo");
         assert!(context.contains("`prepare_forecast`"));
@@ -4875,7 +4875,7 @@ __________
     #[test]
     fn natural_teammate_request_delegates_and_then_awaits() {
         let agents_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../demos/engineering-team/agents");
+            .join("../../examples/engineering-team/agents");
         let registry = farm::FarmRegistry::load_dir(&agents_dir).unwrap();
         let tools = vec!["delegate_task".to_string(), "await_task".to_string()];
         let plan = deterministic_a2a_plan(

@@ -1478,7 +1478,7 @@ mod api_test {
         config.execution_mode = HostExecutionMode::HostOnly;
         config.farm.enabled = true;
         config.farm.manifests_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../demos/engineering-team/agents");
+            .join("../../examples/engineering-team/agents");
         config.farm.entry_agent = Some("product-manager".to_string());
         config.security.control_plane.enabled = true;
         config.security.control_plane.principals = vec![
