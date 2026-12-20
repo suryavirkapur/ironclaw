@@ -9,6 +9,7 @@ mod llm_client;
 mod mcp;
 mod soul_guard;
 mod whatsapp;
+mod whatsapp_cloud;
 
 use auth_transport::AuthenticatedTransport;
 use axum::extract::{Path, Query, State};
@@ -22,7 +23,7 @@ use base64::Engine as _;
 use common::agent::{
     AgentPlan as ToolPlan, PlannedToolCall, ToolObservation as ToolLoopObservation,
 };
-use common::config::{GuestConfig, HostConfig, HostExecutionMode};
+use common::config::{GuestConfig, HostConfig, HostExecutionMode, HostWhatsAppProvider};
 #[cfg(feature = "firecracker")]
 use common::firecracker::{FirecrackerManager, FirecrackerManagerConfig};
 use common::firecracker::{StubVmManager, VmConfig, VmInstance, VmManager};
@@ -153,7 +154,11 @@ async fn run_server(
     } else {
         None
     };
-    let run_whatsapp = should_enable_whatsapp(&config);
+    let whatsapp_enabled = should_enable_whatsapp(&config);
+    let run_whatsapp =
+        whatsapp_enabled && config.whatsapp.provider == HostWhatsAppProvider::LinkedDevice;
+    let run_whatsapp_cloud =
+        whatsapp_enabled && config.whatsapp.provider == HostWhatsAppProvider::CloudApi;
     let whatsapp_config = if run_whatsapp {
         Some(config.whatsapp.clone())
     } else {
@@ -238,6 +243,12 @@ async fn run_server(
         let rx = shutdown_rx.clone();
         Some(tokio::spawn(async move {
             run_whatsapp_loop(whatsapp_state, wa_config, rx).await
+        }))
+    } else if run_whatsapp_cloud {
+        let whatsapp_state = state.clone();
+        let rx = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            whatsapp_cloud::run_whatsapp_cloud_loop(whatsapp_state, rx).await
         }))
     } else {
         None
@@ -477,6 +488,7 @@ struct AppState {
     ws_tickets: Arc<std::sync::Mutex<HashMap<String, WsTicketRecord>>>,
     mcp_gateway: Arc<mcp::McpGateway>,
     farm_agent_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    whatsapp_cloud: Option<whatsapp_cloud::WhatsAppCloudRuntime>,
 }
 
 impl AppState {
@@ -574,6 +586,7 @@ impl AppState {
                 .map_err(|err| {
                     IronclawError::new(format!("farm artifact store init failed: {err}"))
                 })?;
+        let whatsapp_cloud = whatsapp_cloud::WhatsAppCloudRuntime::from_config(&config)?;
         Ok(Self {
             host_config: Arc::new(config),
             llm_client,
@@ -593,6 +606,7 @@ impl AppState {
             ws_tickets: Arc::new(std::sync::Mutex::new(HashMap::new())),
             mcp_gateway,
             farm_agent_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            whatsapp_cloud,
         })
     }
 
@@ -5123,11 +5137,17 @@ async fn run_whatsapp_loop(
                     session.session_id
                 );
 
+                let sender_jid = session.sender_jid.clone();
+                let sink = WhatsAppChannelSink {
+                    client: client.as_ref(),
+                    sender_jid: &sender_jid,
+                };
                 if let Err(err) = handle_whatsapp_text(
                     &state,
-                    &client,
+                    &sink,
                     session,
                     &incoming.text,
+                    None,
                 ).await {
                     tracing::error!("whatsapp message handling failed: {err}");
                     let _ = session.append_assistant_message(
@@ -5201,9 +5221,10 @@ async fn enforce_whatsapp_idle_timeouts(
 
 async fn handle_whatsapp_text(
     state: &AppState,
-    client: &whatsapp_rust::Client,
+    sink: &dyn ChannelSink,
     session: &mut whatsapp::WhatsAppSession,
     text: &str,
+    upload: Option<&UploadedFile>,
 ) -> Result<(), IronclawError> {
     let history = session.transcript.prompt_history();
     let now = now_ms()?;
@@ -5217,7 +5238,7 @@ async fn handle_whatsapp_text(
     // Handle memory commands (remember, pins, forget).
     if let Some(command) = parse_memory_command(text) {
         let output = execute_memory_command(state, &session.user_id, &session.session_id, command)?;
-        whatsapp::send_whatsapp_message(client, &session.sender_jid, &output).await?;
+        sink.send_text(&output).await?;
         session.append_assistant_message(&output, now_ms()?)?;
         return Ok(());
     }
@@ -5225,7 +5246,7 @@ async fn handle_whatsapp_text(
     let mut attempt = 0usize;
     let mut last_error = IronclawError::new("whatsapp request failed");
     while attempt < TELEGRAM_RETRY_MAX_ATTEMPTS {
-        match handle_whatsapp_text_once(state, client, session, text, &history).await {
+        match handle_whatsapp_text_once(state, sink, session, text, upload, &history).await {
             Ok(output) => {
                 session.append_assistant_message(&output, now_ms()?)?;
                 session.transport_failures = 0;
@@ -5257,20 +5278,26 @@ async fn handle_whatsapp_text(
 
 async fn handle_whatsapp_text_once(
     state: &AppState,
-    client: &whatsapp_rust::Client,
+    sink: &dyn ChannelSink,
     session: &mut whatsapp::WhatsAppSession,
     text: &str,
+    upload: Option<&UploadedFile>,
     history: &[ConversationMessage],
 ) -> Result<String, IronclawError> {
     if let Some(message) =
         telegram_firecracker_requirement_error(state.execution_mode, state.local_guest)
     {
-        whatsapp::send_whatsapp_message(client, &session.sender_jid, message).await?;
+        sink.send_text(message).await?;
         return Ok(message.to_string());
     }
 
     let host_allowed_tools = allowed_tools_for_agent(state, &session.user_id);
     if state.execution_mode == RuntimeExecutionMode::HostOnly {
+        if upload.is_some() {
+            return Err(IronclawError::new(
+                "file analysis requires a Firecracker guest",
+            ));
+        }
         let output = run_host_turn(
             state,
             &session.user_id,
@@ -5279,18 +5306,19 @@ async fn handle_whatsapp_text_once(
             Some(history),
         )
         .await?;
-        whatsapp::send_whatsapp_message(client, &session.sender_jid, &output).await?;
+        sink.send_text(&output).await?;
         return Ok(output);
     }
 
     ensure_whatsapp_session_transport(state, session).await?;
-    let payload = message_envelope::Payload::UserMessage(common::proto::ironclaw::UserMessage {
-        text: text.to_string(),
-    });
-    let sink = WhatsAppChannelSink {
-        client,
-        sender_jid: &session.sender_jid,
-    };
+    let payload = upload.map_or_else(
+        || {
+            message_envelope::Payload::UserMessage(common::proto::ironclaw::UserMessage {
+                text: text.to_string(),
+            })
+        },
+        |file| message_envelope::Payload::UploadedFile(file.clone()),
+    );
     let transport = session
         .transport
         .as_mut()
@@ -5305,7 +5333,7 @@ async fn handle_whatsapp_text_once(
         transport.as_mut(),
         payload,
         history,
-        &sink,
+        sink,
     )
     .await
 }

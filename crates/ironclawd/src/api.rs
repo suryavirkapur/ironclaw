@@ -1,6 +1,6 @@
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{header, HeaderValue, Request, Response, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode};
 use axum::middleware::{self, Next};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -63,6 +63,16 @@ use crate::AppState;
             channels::whatsapp::WhatsAppMetadata,
             channels::whatsapp::WhatsAppInboundMessage,
             channels::whatsapp::WhatsAppText,
+            channels::whatsapp::WhatsAppContact,
+            channels::whatsapp::WhatsAppProfile,
+            channels::whatsapp::WhatsAppStatus,
+            channels::whatsapp::WhatsAppMedia,
+            channels::whatsapp::WhatsAppLocation,
+            channels::whatsapp::WhatsAppInteractive,
+            channels::whatsapp::WhatsAppButtonReply,
+            channels::whatsapp::WhatsAppListReply,
+            channels::whatsapp::WhatsAppReaction,
+            channels::whatsapp::WhatsAppMessageContext,
             WhatsAppVerifyQuery,
             VmSummary,
             VmDetail,
@@ -1092,7 +1102,8 @@ pub struct WhatsAppVerifyQuery {
     params(WhatsAppVerifyQuery),
     responses(
         (status = 200, description = "verification challenge echoed"),
-        (status = 403, description = "token mismatch")
+        (status = 403, description = "token mismatch or channel disallowed"),
+        (status = 503, description = "whatsapp cloud api is not configured")
     )
 )]
 async fn channel_whatsapp_verify(
@@ -1103,12 +1114,17 @@ async fn channel_whatsapp_verify(
     let token = query.hub_verify_token.as_deref().unwrap_or("");
     let challenge = query.hub_challenge.unwrap_or_default();
 
+    if !security::auth::channel_allowed(&state.host_config.security.allowed_channels, "whatsapp") {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if mode != "subscribe" {
         return Err(StatusCode::FORBIDDEN);
     }
 
-    let expected = state.host_config.security.webhook_secret.as_str();
-    if token != expected {
+    let Some(runtime) = state.whatsapp_cloud.clone() else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    if !runtime.verify_token_matches(token) {
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -1122,22 +1138,70 @@ async fn channel_whatsapp_verify(
     request_body = channels::whatsapp::WhatsAppWebhook,
     responses(
         (status = 200, description = "webhook accepted"),
-        (status = 400, description = "parse error", body = ApiError)
+        (status = 400, description = "parse error", body = ApiError),
+        (status = 401, description = "invalid signature", body = ApiError),
+        (status = 403, description = "whatsapp channel is not allowed", body = ApiError),
+        (status = 503, description = "whatsapp cloud api is not configured", body = ApiError)
     )
 )]
 async fn channel_whatsapp_webhook(
     State(state): State<AppState>,
-    Json(webhook): Json<channels::whatsapp::WhatsAppWebhook>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
-    let messages = channels::whatsapp::parse_webhook(webhook).map_err(|err| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ApiError::new(err.to_string())),
-        )
-    })?;
-    tracing::info!("whatsapp webhook messages_count={}", messages.len(),);
-    // todo: route each inbound message to guest via vsock/ipc
-    let _ = (state, messages);
+    if !security::auth::channel_allowed(&state.host_config.security.allowed_channels, "whatsapp") {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ApiError::new("whatsapp channel is not allowed")),
+        ));
+    }
+    let Some(runtime) = state.whatsapp_cloud.clone() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiError::new("whatsapp cloud api is not configured")),
+        ));
+    };
+    let signature = headers
+        .get("x-hub-signature-256")
+        .and_then(|value| value.to_str().ok());
+    if !runtime.verify_signature(&body, signature) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(ApiError::new("invalid whatsapp webhook signature")),
+        ));
+    }
+    let webhook: channels::whatsapp::WhatsAppWebhook =
+        serde_json::from_slice(&body).map_err(|err| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError::new(format!(
+                    "whatsapp webhook parse failed: {err}"
+                ))),
+            )
+        })?;
+    let parsed_count = webhook.entry.len();
+    let messages = channels::whatsapp::parse_webhook_messages(webhook);
+    let expected_phone_number_id = runtime.phone_number_id().to_string();
+    let before_filter = messages.len();
+    let messages = messages
+        .into_iter()
+        .filter(|message| message.business_phone_number_id == expected_phone_number_id)
+        .collect::<Vec<_>>();
+    let wrong_number_count = before_filter.saturating_sub(messages.len());
+    if wrong_number_count > 0 {
+        tracing::warn!(
+            "whatsapp cloud webhook ignored {} messages for unconfigured phone number ids",
+            wrong_number_count
+        );
+    }
+    tracing::info!(
+        "whatsapp cloud webhook entries={} messages_count={}",
+        parsed_count,
+        messages.len()
+    );
+    if !messages.is_empty() {
+        crate::whatsapp_cloud::spawn_message_batch(state, messages);
+    }
     Ok(StatusCode::OK)
 }
 
@@ -1397,6 +1461,7 @@ mod api_test {
     use axum::body::to_bytes;
     use common::config::{
         HostControlPlanePrincipalConfig, HostControlPlaneRole, HostExecutionMode,
+        HostWhatsAppProvider,
     };
     use tower::ServiceExt;
 
@@ -1471,6 +1536,57 @@ mod api_test {
         (temp, state, token_a, token_b, artifact.id)
     }
 
+    fn whatsapp_cloud_test_state() -> (tempfile::TempDir, AppState) {
+        whatsapp_cloud_test_state_with_channels(&["whatsapp"])
+    }
+
+    fn whatsapp_cloud_test_state_with_channels(
+        allowed_channels: &[&str],
+    ) -> (tempfile::TempDir, AppState) {
+        whatsapp_cloud_test_state_with_verify(allowed_channels, Some("test-verify-token"), None, "")
+    }
+
+    fn whatsapp_cloud_test_state_with_verify(
+        allowed_channels: &[&str],
+        verify_token_env_value: Option<&str>,
+        config_verify_token: Option<&str>,
+        webhook_secret: &str,
+    ) -> (tempfile::TempDir, AppState) {
+        let temp = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENAI_API_KEY", "test-only-api-key");
+        std::env::set_var("IRONCLAWD_TEST_WA_ACCESS_TOKEN", "test-access-token");
+        std::env::set_var("IRONCLAWD_TEST_WA_APP_SECRET", "test-app-secret");
+        if let Some(verify_token) = verify_token_env_value {
+            std::env::set_var("IRONCLAWD_TEST_WA_VERIFY_TOKEN", verify_token);
+        } else {
+            std::env::remove_var("IRONCLAWD_TEST_WA_VERIFY_TOKEN");
+        }
+        let mut config = common::config::HostConfig::default_for_local(temp.path().join("users"));
+        config.execution_mode = HostExecutionMode::HostOnly;
+        config.whatsapp.enabled = true;
+        config.whatsapp.provider = HostWhatsAppProvider::CloudApi;
+        config.whatsapp.phone_number_id = Some("109876543210987".to_string());
+        config.whatsapp.allowlist = vec!["15551234567".to_string()];
+        config.whatsapp.access_token_env = "IRONCLAWD_TEST_WA_ACCESS_TOKEN".to_string();
+        config.whatsapp.app_secret_env = "IRONCLAWD_TEST_WA_APP_SECRET".to_string();
+        config.whatsapp.verify_token_env = "IRONCLAWD_TEST_WA_VERIFY_TOKEN".to_string();
+        config.whatsapp.verify_token = config_verify_token.map(str::to_string);
+        config.security.webhook_secret = webhook_secret.to_string();
+        config.security.allowed_channels = allowed_channels
+            .iter()
+            .map(|channel| channel.to_string())
+            .collect();
+        let state = AppState::new(config).unwrap();
+        (temp, state)
+    }
+
+    const WHATSAPP_STATUS_BODY: &str = "{\"object\":\"whatsapp_business_account\",\"entry\":[{\"id\":\"123\",\"changes\":[{\"field\":\"messages\",\"value\":{\"messaging_product\":\"whatsapp\",\"metadata\":{\"display_phone_number\":\"15550001111\",\"phone_number_id\":\"109876543210987\"},\"statuses\":[{\"id\":\"wamid.sent\",\"status\":\"sent\",\"timestamp\":\"1735689610\",\"recipient_id\":\"15551234567\"}]}}]}]}";
+    const WHATSAPP_STATUS_SIGNATURE: &str =
+        "sha256=ff689249796432dc04a73a7203926c5b539a94c288fab0889a09a7b86dc49bdc";
+    const WHATSAPP_MALFORMED_BODY: &str = "{invalid json";
+    const WHATSAPP_MALFORMED_SIGNATURE: &str =
+        "sha256=6a3812b276b7ba0ac5b5b237ae21d3144cc460399bdb14c89f5fef6db0aa652a";
+
     fn authorized_request(path: &str, token: &str) -> Request<Body> {
         Request::builder()
             .uri(path)
@@ -1508,6 +1624,138 @@ mod api_test {
         assert!(json.contains("/api/admin/keys"));
         assert!(json.contains("/api/admin/memory"));
         assert!(json.contains("/api/admin/heartbeat"));
+    }
+
+    #[tokio::test]
+    async fn whatsapp_cloud_verification_uses_dedicated_token() {
+        let _guard = AUTH_ENV_LOCK.lock().await;
+        let (_temp, state) = whatsapp_cloud_test_state();
+        for env_name in [
+            "IRONCLAWD_TEST_WA_ACCESS_TOKEN",
+            "IRONCLAWD_TEST_WA_APP_SECRET",
+            "IRONCLAWD_TEST_WA_VERIFY_TOKEN",
+        ] {
+            assert!(std::env::var_os(env_name).is_none());
+        }
+        let router = build_router(state);
+        let valid = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/channels/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=test-verify-token&hub.challenge=challenge-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(valid.status(), StatusCode::OK);
+        let body = to_bytes(valid.into_body(), 1024).await.unwrap();
+        assert_eq!(body.as_ref(), b"challenge-1");
+
+        let invalid = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/channels/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=challenge-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn whatsapp_cloud_verification_falls_back_to_config_then_webhook_secret() {
+        let _guard = AUTH_ENV_LOCK.lock().await;
+        for (config_token, webhook_secret, expected_token) in [
+            (Some("config-verify-token"), "", "config-verify-token"),
+            (None, "fallback-webhook-secret", "fallback-webhook-secret"),
+        ] {
+            let (_temp, state) = whatsapp_cloud_test_state_with_verify(
+                &["whatsapp"],
+                None,
+                config_token,
+                webhook_secret,
+            );
+            let response = build_router(state)
+                .oneshot(
+                    Request::builder()
+                        .uri(format!(
+                            "/api/channels/whatsapp/webhook?hub.mode=subscribe&hub.verify_token={expected_token}&hub.challenge=fallback-test"
+                        ))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(body.as_ref(), b"fallback-test");
+        }
+    }
+
+    #[tokio::test]
+    async fn whatsapp_cloud_webhook_requires_valid_signature() {
+        let _guard = AUTH_ENV_LOCK.lock().await;
+        let (_temp, state) = whatsapp_cloud_test_state();
+        let router = build_router(state);
+        for (signature, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("sha256=deadbeef"), StatusCode::UNAUTHORIZED),
+            (Some(WHATSAPP_STATUS_SIGNATURE), StatusCode::OK),
+        ] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/api/channels/whatsapp/webhook")
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(signature) = signature {
+                request = request.header("x-hub-signature-256", signature);
+            }
+            let response = router
+                .clone()
+                .oneshot(request.body(Body::from(WHATSAPP_STATUS_BODY)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn whatsapp_cloud_webhook_rejects_disallowed_channel() {
+        let _guard = AUTH_ENV_LOCK.lock().await;
+        let (_temp, state) = whatsapp_cloud_test_state_with_channels(&["telegram"]);
+        let response = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/channels/whatsapp/webhook")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-hub-signature-256", WHATSAPP_STATUS_SIGNATURE)
+                    .body(Body::from(WHATSAPP_STATUS_BODY))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn whatsapp_cloud_webhook_rejects_signed_malformed_json() {
+        let _guard = AUTH_ENV_LOCK.lock().await;
+        let (_temp, state) = whatsapp_cloud_test_state();
+        let response = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/channels/whatsapp/webhook")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-hub-signature-256", WHATSAPP_MALFORMED_SIGNATURE)
+                    .body(Body::from(WHATSAPP_MALFORMED_BODY))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
