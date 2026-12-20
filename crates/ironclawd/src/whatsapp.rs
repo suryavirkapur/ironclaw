@@ -7,18 +7,18 @@ use crate::channel::ReplyReference;
 use crate::{IronclawError, MAX_INBOUND_FILE_BYTES};
 use common::config::{HostWhatsAppConfig, HostWhatsAppTranscriptionConfig};
 use common::proto::ironclaw::{Artifact, UploadedFile};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio::sync::Semaphore;
-use wacore::proto_helpers::MessageExt;
+use wacore::proto_helpers::{MessageBuilderExt, MessageExt};
 use wacore::types::events::Event;
 use wacore::types::message::MessageInfo;
-use wacore_binary::builder::NodeBuilder;
 use wacore_binary::jid::{Jid, JidExt};
-use wacore_binary::node::Node;
+use waproto::proto;
+use waproto::protobuf::MessageField;
 use waproto::whatsapp as wa;
 use whatsapp_rust::bot::Bot;
 use whatsapp_rust::download::MediaType;
@@ -108,11 +108,9 @@ pub async fn start_whatsapp_bot(
     let db_path_str = db_path
         .to_str()
         .ok_or_else(|| IronclawError::new("whatsapp session path is not valid utf-8"))?;
-    let backend = Arc::new(
-        whatsapp_rust::store::SqliteStore::new(db_path_str)
-            .await
-            .map_err(|err| IronclawError::new(format!("whatsapp sqlite store failed: {err}")))?,
-    );
+    let backend = whatsapp_rust::store::SqliteStore::open(db_path_str)
+        .await
+        .map_err(|err| IronclawError::new(format!("whatsapp sqlite store failed: {err}")))?;
     for suffix in ["", "-wal", "-shm"] {
         let path = PathBuf::from(format!("{}{}", db_path.display(), suffix));
         if path.exists() {
@@ -139,15 +137,18 @@ pub async fn start_whatsapp_bot(
     let mut builder = Bot::builder()
         .with_backend(backend)
         .with_transport_factory(whatsapp_rust::transport::TokioWebSocketTransportFactory::new())
-        .with_http_client(whatsapp_rust::transport::UreqHttpClient::new());
-    if let Some(phone_number) = resolve_pair_phone_number(config) {
+        .with_http_client(whatsapp_rust::http::UreqHttpClient::new())
+        .with_runtime(whatsapp_rust::TokioRuntime)
+        .with_event_delivery(whatsapp_rust::bot::EventDelivery::ConcurrentUnbounded);
+    let pair_phone_number = resolve_pair_phone_number(config);
+    if let Some(phone_number) = pair_phone_number.clone() {
         tracing::info!("whatsapp: requesting a phone-number pairing code");
         builder = builder.with_pair_code(whatsapp_rust::pair_code::PairCodeOptions {
             phone_number,
             ..Default::default()
         });
     }
-    let mut bot = builder
+    let bot = builder
         .on_event(move |event, client| {
             let tx = event_tx.clone();
             let auth_tx = auth_event_tx.clone();
@@ -155,26 +156,27 @@ pub async fn start_whatsapp_bot(
             let qr_file = qr_file.clone();
             let code_file = code_file.clone();
             let transcriber = event_transcriber.clone();
+            let pair_phone_number = pair_phone_number.clone();
             async move {
-                match event {
-                    Event::PairingCode { code, timeout } => {
+                match event.as_ref() {
+                    Event::PairingCode(pairing) => {
                         let _ = auth_tx.send(AuthState::QrShown);
-                        write_private_file(&code_file, &code);
+                        write_private_file(&code_file, &pairing.code);
                         tracing::info!(
                             "whatsapp: pairing code {} (valid ~{}s). On your phone: WhatsApp > \
                              Linked devices > Link a device > Link with phone number instead",
-                            format_pairing_code(&code),
-                            timeout.as_secs()
+                            format_pairing_code(&pairing.code),
+                            pairing.timeout.as_secs()
                         );
                     }
-                    Event::PairingQrCode { code, .. } => {
+                    Event::PairingQrCode(qr) => {
                         let _ = auth_tx.send(AuthState::QrShown);
                         tracing::info!(
                             "whatsapp: scan this qr code to login (raw data in {})",
                             qr_file.display()
                         );
-                        write_private_file(&qr_file, &code);
-                        if let Err(err) = qr2term::print_qr(&code) {
+                        write_private_file(&qr_file, &qr.code);
+                        if let Err(err) = qr2term::print_qr(&qr.code) {
                             tracing::error!("whatsapp qr render failed: {err}");
                             println!(
                                 "QR rendering failed; raw pairing data is in {}",
@@ -182,7 +184,7 @@ pub async fn start_whatsapp_bot(
                             );
                         }
                     }
-                    Event::PairSuccess(ref pair_success) => {
+                    Event::PairSuccess(pair_success) => {
                         let _ = auth_tx.send(AuthState::Paired);
                         let _ = std::fs::remove_file(&qr_file);
                         let _ = std::fs::remove_file(&code_file);
@@ -192,116 +194,60 @@ pub async fn start_whatsapp_bot(
                             pair_success.platform
                         );
                     }
-                    Event::PairError(ref error) => {
+                    Event::PairError(error) => {
                         let _ = auth_tx.send(AuthState::PairFailed(error.error.clone()));
                         tracing::error!("whatsapp pairing failed: {}", error.error);
+                    }
+                    Event::PairingCodeError(error) => {
+                        let _ = auth_tx.send(AuthState::PairFailed(error.error.clone()));
+                        tracing::error!("whatsapp phone-number pairing failed: {}", error.error);
+                    }
+                    Event::PairingQrCodesExhausted(exhausted) if exhausted.disconnected => {
+                        let reason = "whatsapp pairing QR codes exhausted".to_string();
+                        let _ = auth_tx.send(AuthState::PairFailed(reason.clone()));
+                        tracing::error!("{reason}");
+                    }
+                    Event::PairingCodeRefresh(refresh) => {
+                        if let Some(phone_number) = pair_phone_number.clone() {
+                            tracing::warn!(
+                                "whatsapp: pairing code must be refreshed; requesting a replacement"
+                            );
+                            let client = client.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = client
+                                    .pair_with_code(whatsapp_rust::pair_code::PairCodeOptions {
+                                        phone_number,
+                                        ..Default::default()
+                                    })
+                                    .await
+                                {
+                                    tracing::error!(
+                                        "whatsapp replacement pairing-code request failed: {err}"
+                                    );
+                                }
+                            });
+                        } else {
+                            tracing::warn!(
+                                "whatsapp: pairing code refresh requested without a phone-number flow (force_manual={})",
+                                refresh.force_manual
+                            );
+                        }
                     }
                     Event::Connected(_) => {
                         let _ = auth_tx.send(AuthState::Connected);
                         tracing::info!("whatsapp: connected");
                     }
-                    Event::Message(ref msg, ref info) => {
-                        if was_sent_by_bot(&info.id) {
-                            return;
-                        }
-                        let media = extract_media_from_message(msg);
-                        let media_kind = media.as_ref().map(|media| media.kind());
-                        let caption = extract_text_from_message(msg);
-                        let caption_quote = caption
-                            .as_deref()
-                            .filter(|text| !text.trim().is_empty())
-                            .map(|text| text.chars().take(500).collect::<String>());
-                        if caption.is_none() && media.is_none() {
-                            return;
-                        }
-                        let own_pn = client.get_pn().await;
-                        let own_lid = client.get_lid().await;
-                        let Some(reply_jid) = admit_message(
-                            &filter_config,
-                            msg,
-                            info,
-                            own_pn.as_ref(),
-                            own_lid.as_ref(),
-                        ) else {
-                            return;
-                        };
-
-                        if let Err(err) = mark_whatsapp_read(&client, info).await {
-                            tracing::debug!("whatsapp read receipt failed: {err}");
-                        }
-                        // Media download and transcription can take seconds. Start composing at
-                        // the ingress edge; the shared channel loop refreshes the same state while
-                        // the agent turn runs, and WhatsApp expires it automatically if ingress fails.
-                        if let Err(err) = send_whatsapp_typing(&client, &reply_jid, true).await {
-                            tracing::debug!("whatsapp initial composing presence failed: {err}");
-                        }
-
-                        let _media_permit = if media.is_some() {
-                            MEDIA_PREPARE_SEMAPHORE.acquire().await.ok()
-                        } else {
-                            None
-                        };
-                        let mut upload = None;
-                        if let Some(media) = media {
-                            let prompt = caption
-                                .as_deref()
-                                .filter(|text| !text.trim().is_empty())
-                                .unwrap_or(default_media_prompt(media.kind()));
-                            match download_incoming_media(
+                    Event::Messages(batch) => {
+                        for inbound in batch.iter() {
+                            handle_incoming_message(
                                 &client,
-                                &media,
-                                prompt,
-                                filter_config
-                                    .max_media_bytes
-                                    .min(MAX_INBOUND_FILE_BYTES as u64),
+                                &tx,
+                                &filter_config,
+                                transcriber.as_ref(),
+                                &inbound.message,
+                                &inbound.info,
                             )
-                            .await
-                            {
-                                Ok(file) => upload = Some(file),
-                                Err(err) => {
-                                    tracing::warn!("whatsapp media download rejected: {err}");
-                                    let _ = send_whatsapp_typing(&client, &reply_jid, false).await;
-                                    let notice = format!("warning: {}", user_error_detail(&err));
-                                    let _ =
-                                        send_whatsapp_message(&client, &reply_jid, &notice).await;
-                                    return;
-                                }
-                            }
-                        }
-
-                        let mut message_text = caption.unwrap_or_default();
-                        let mut drop_upload = false;
-                        if let Some(file) = upload.as_mut() {
-                            let (prepared_text, keep_upload) =
-                                prepare_audio_upload(file, message_text, transcriber.as_ref())
-                                    .await;
-                            message_text = prepared_text;
-                            drop_upload = !keep_upload;
-                        }
-                        if drop_upload {
-                            upload = None;
-                        }
-                        let quote_text = caption_quote
-                            .or_else(|| media_kind.map(media_quote_placeholder))
-                            .or_else(|| {
-                                (!message_text.trim().is_empty())
-                                    .then(|| message_text.chars().take(500).collect::<String>())
-                            });
-                        let quoted_text = extract_quoted_text_from_message(msg);
-                        let incoming = IncomingWhatsAppMessage {
-                            sender_jid: reply_jid,
-                            author_jid: info.source.sender.to_non_ad().to_string(),
-                            text: message_text,
-                            timestamp_ms: u64::try_from(info.timestamp.timestamp_millis())
-                                .unwrap_or(0),
-                            message_id: info.id.clone(),
-                            upload,
-                            quoted_text,
-                            quote_text,
-                            from_owner: is_owner_sender(&filter_config, info),
-                        };
-                        if tx.send(incoming).await.is_err() {
-                            tracing::warn!("whatsapp message channel closed");
+                            .await;
                         }
                     }
                     _ => {}
@@ -314,16 +260,21 @@ pub async fn start_whatsapp_bot(
 
     let client = bot.client();
 
-    // Spawn the bot event loop in the background.
+    // Spawn the bot event loop in the background and keep its completion observable.
+    let handle = bot.spawn();
     tokio::spawn(async move {
-        match bot.run().await {
-            Ok(handle) => {
-                if let Err(err) = handle.await {
-                    tracing::error!("whatsapp bot run handle failed: {err}");
-                }
+        match handle.await {
+            whatsapp_rust::bot::BotRunOutcome::Completed(reason) => {
+                tracing::info!("whatsapp bot run completed: {reason:?}");
             }
-            Err(err) => {
-                tracing::error!("whatsapp bot run failed: {err}");
+            whatsapp_rust::bot::BotRunOutcome::AbortRequested => {
+                tracing::warn!("whatsapp bot run abort requested");
+            }
+            whatsapp_rust::bot::BotRunOutcome::Unobserved => {
+                tracing::error!("whatsapp bot run finished without an observed reason");
+            }
+            other => {
+                tracing::debug!("whatsapp bot run finished with outcome {other:?}");
             }
         }
     });
@@ -362,6 +313,111 @@ pub async fn start_whatsapp_bot(
     }
 
     Ok((client, rx))
+}
+
+async fn handle_incoming_message(
+    client: &Client,
+    tx: &mpsc::Sender<IncomingWhatsAppMessage>,
+    filter_config: &HostWhatsAppConfig,
+    transcriber: Option<&WhatsAppTranscriber>,
+    msg: &wa::Message,
+    info: &MessageInfo,
+) {
+    if was_sent_by_bot(info.id.as_str()) {
+        return;
+    }
+    let media = extract_media_from_message(msg);
+    let media_kind = media.as_ref().map(|media| media.kind());
+    let caption = extract_text_from_message(msg);
+    let caption_quote = caption
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| text.chars().take(500).collect::<String>());
+    if caption.is_none() && media.is_none() {
+        return;
+    }
+    let own_pn = client.pn();
+    let own_lid = client.lid();
+    let Some(reply_jid) =
+        admit_message(filter_config, msg, info, own_pn.as_ref(), own_lid.as_ref())
+    else {
+        return;
+    };
+
+    if let Err(err) = mark_whatsapp_read(client, info).await {
+        tracing::debug!("whatsapp read receipt failed: {err}");
+    }
+    // Media download and transcription can take seconds. Start composing at
+    // the ingress edge; the shared channel loop refreshes the same state while
+    // the agent turn runs, and WhatsApp expires it automatically if ingress fails.
+    if let Err(err) = send_whatsapp_typing(client, &reply_jid, true).await {
+        tracing::debug!("whatsapp initial composing presence failed: {err}");
+    }
+
+    let _media_permit = if media.is_some() {
+        MEDIA_PREPARE_SEMAPHORE.acquire().await.ok()
+    } else {
+        None
+    };
+    let mut upload = None;
+    if let Some(media) = media {
+        let prompt = caption
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or(default_media_prompt(media.kind()));
+        match download_incoming_media(
+            client,
+            &media,
+            prompt,
+            filter_config
+                .max_media_bytes
+                .min(MAX_INBOUND_FILE_BYTES as u64),
+        )
+        .await
+        {
+            Ok(file) => upload = Some(file),
+            Err(err) => {
+                tracing::warn!("whatsapp media download rejected: {err}");
+                let _ = send_whatsapp_typing(client, &reply_jid, false).await;
+                let notice = format!("warning: {}", user_error_detail(&err));
+                let _ = send_whatsapp_message(client, &reply_jid, &notice).await;
+                return;
+            }
+        }
+    }
+
+    let mut message_text = caption.unwrap_or_default();
+    let mut drop_upload = false;
+    if let Some(file) = upload.as_mut() {
+        let (prepared_text, keep_upload) =
+            prepare_audio_upload(file, message_text, transcriber).await;
+        message_text = prepared_text;
+        drop_upload = !keep_upload;
+    }
+    if drop_upload {
+        upload = None;
+    }
+    let quote_text = caption_quote
+        .or_else(|| media_kind.map(media_quote_placeholder))
+        .or_else(|| {
+            (!message_text.trim().is_empty())
+                .then(|| message_text.chars().take(500).collect::<String>())
+        });
+    let quoted_text = extract_quoted_text_from_message(msg);
+    let incoming = IncomingWhatsAppMessage {
+        sender_jid: reply_jid,
+        author_jid: info.source.sender.to_non_ad().to_string(),
+        text: message_text,
+        timestamp_ms: u64::try_from(info.timestamp.as_millis()).unwrap_or(0),
+        message_id: info.id.to_string(),
+        upload,
+        quoted_text,
+        quote_text,
+        from_owner: is_owner_sender(filter_config, info),
+    };
+    if tx.send(incoming).await.is_err() {
+        tracing::warn!("whatsapp message channel closed");
+    }
 }
 
 fn set_private_permissions(path: &StdPath, mode: u32) {
@@ -601,37 +657,27 @@ impl<'a> WhatsAppMediaRef<'a> {
             _ => None,
         }
     }
-
-    pub fn context_info(&self) -> Option<&'a wa::ContextInfo> {
-        match self {
-            Self::Image(message) => message.context_info.as_deref(),
-            Self::Video(message) => message.context_info.as_deref(),
-            Self::Audio(message) => message.context_info.as_deref(),
-            Self::Document(message) => message.context_info.as_deref(),
-            Self::Sticker(message) => message.context_info.as_deref(),
-        }
-    }
 }
 
 /// Extract downloadable media from a WhatsApp message.
 pub fn extract_media_from_message(msg: &wa::Message) -> Option<WhatsAppMediaRef<'_>> {
     let base = msg.get_base_message();
-    if let Some(message) = base.image_message.as_deref() {
+    if let Some(message) = base.image_message.as_option() {
         return Some(WhatsAppMediaRef::Image(message));
     }
-    if let Some(message) = base.document_message.as_deref() {
+    if let Some(message) = base.document_message.as_option() {
         return Some(WhatsAppMediaRef::Document(message));
     }
-    if let Some(message) = base.audio_message.as_deref() {
+    if let Some(message) = base.audio_message.as_option() {
         return Some(WhatsAppMediaRef::Audio(message));
     }
-    if let Some(message) = base.video_message.as_deref() {
+    if let Some(message) = base.video_message.as_option() {
         return Some(WhatsAppMediaRef::Video(message));
     }
-    if let Some(message) = base.ptv_message.as_deref() {
+    if let Some(message) = base.ptv_message.as_option() {
         return Some(WhatsAppMediaRef::Video(message));
     }
-    if let Some(message) = base.sticker_message.as_deref() {
+    if let Some(message) = base.sticker_message.as_option() {
         return Some(WhatsAppMediaRef::Sticker(message));
     }
     None
@@ -643,7 +689,7 @@ pub fn extract_text_from_message(msg: &wa::Message) -> Option<String> {
     if let Some(text) = base.conversation.as_ref().filter(|text| !text.is_empty()) {
         return Some(text.clone());
     }
-    if let Some(ext) = base.extended_text_message.as_deref() {
+    if let Some(ext) = base.extended_text_message.as_option() {
         if let Some(text) = ext.text.as_ref().filter(|text| !text.is_empty()) {
             return Some(text.clone());
         }
@@ -655,19 +701,11 @@ pub fn extract_text_from_message(msg: &wa::Message) -> Option<String> {
 }
 
 pub fn extract_context_info(msg: &wa::Message) -> Option<&wa::ContextInfo> {
-    let base = msg.get_base_message();
-    if let Some(context) = base
-        .extended_text_message
-        .as_deref()
-        .and_then(|message| message.context_info.as_deref())
-    {
-        return Some(context);
-    }
-    extract_media_from_message(base).and_then(|media| media.context_info())
+    msg.context_info()
 }
 
 pub fn extract_quoted_text_from_message(msg: &wa::Message) -> Option<String> {
-    let quoted = extract_context_info(msg)?.quoted_message.as_deref()?;
+    let quoted = extract_context_info(msg)?.quoted_message.as_option()?;
     if let Some(text) = extract_text_from_message(quoted).filter(|text| !text.trim().is_empty()) {
         return Some(text);
     }
@@ -721,7 +759,10 @@ pub async fn download_incoming_media(
         )));
     }
     let data = client
-        .download(media.as_downloadable())
+        .download(
+            media.as_downloadable(),
+            whatsapp_rust::download::DownloadLimits::default(),
+        )
         .await
         .map_err(|err| IronclawError::new(format!("whatsapp media download failed: {err}")))?;
     if data.len() as u64 > max_media_bytes {
@@ -1148,44 +1189,32 @@ pub async fn send_whatsapp_message_with_reply(
         .parse()
         .map_err(|err| IronclawError::new(format!("whatsapp jid parse failed: {err}")))?;
     let message = build_whatsapp_text_message(text, reply);
-    let id = client
+    let result = client
         .send_message(jid, message)
         .await
         .map_err(|err| IronclawError::new(format!("whatsapp send failed: {err}")))?;
-    remember_sent_id(id);
+    remember_sent_id(result.message_id.into_string());
     Ok(())
 }
 
 fn build_whatsapp_text_message(text: &str, reply: Option<&ReplyReference>) -> wa::Message {
     if let Some(reply) = reply {
-        return wa::Message {
-            extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
-                text: Some(text.to_string()),
-                context_info: Some(Box::new(reply_context_info(reply))),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
+        return wa::Message::text_with_context(text, reply_context_info(reply));
     }
-    wa::Message {
-        conversation: Some(text.to_string()),
-        ..Default::default()
-    }
+    wa::Message::text(text)
 }
 
 fn reply_context_info(reply: &ReplyReference) -> wa::ContextInfo {
-    wa::ContextInfo {
-        stanza_id: non_empty(reply.message_id.clone()),
-        participant: non_empty(reply.sender_id.clone()),
-        remote_jid: non_empty(reply.conversation_id.clone()),
-        quoted_message: reply.quoted_text.as_ref().map(|text| {
-            Box::new(wa::Message {
-                conversation: Some(text.clone()),
-                ..Default::default()
-            })
-        }),
-        ..Default::default()
+    let mut context = wa::ContextInfo::default();
+    context.stanza_id = non_empty(reply.message_id.clone());
+    context.participant = non_empty(reply.sender_id.clone());
+    context.remote_jid = non_empty(reply.conversation_id.clone());
+    if let Some(text) = reply.quoted_text.as_ref() {
+        let mut quoted = wa::Message::default();
+        quoted.conversation = Some(text.clone());
+        context.quoted_message = MessageField::some(quoted);
     }
+    context
 }
 
 fn non_empty(value: String) -> Option<String> {
@@ -1215,30 +1244,20 @@ pub async fn send_whatsapp_typing(
     }
 }
 
-fn build_read_receipt_node(info: &MessageInfo) -> Option<Node> {
+fn read_receipt_parts(info: &MessageInfo) -> Option<(Jid, Option<Jid>, &str)> {
     if info.source.is_from_me {
         return None;
     }
-    let mut attrs = HashMap::new();
-    attrs.insert("to".to_string(), info.source.chat.to_non_ad().to_string());
-    attrs.insert("type".to_string(), "read".to_string());
-    attrs.insert("id".to_string(), info.id.clone());
-    attrs.insert("t".to_string(), chrono::Utc::now().timestamp().to_string());
-    if info.source.is_group {
-        attrs.insert(
-            "participant".to_string(),
-            info.source.sender.to_non_ad().to_string(),
-        );
-    }
-    Some(NodeBuilder::new("receipt").attrs(attrs).build())
+    let participant = info.source.is_group.then(|| info.source.sender.to_non_ad());
+    Some((info.source.chat.to_non_ad(), participant, info.id.as_str()))
 }
 
 pub async fn mark_whatsapp_read(client: &Client, info: &MessageInfo) -> Result<(), IronclawError> {
-    let Some(node) = build_read_receipt_node(info) else {
+    let Some((chat, participant, message_id)) = read_receipt_parts(info) else {
         return Ok(());
     };
     client
-        .send_node(node)
+        .mark_as_read(&chat, participant.as_ref(), &[message_id])
         .await
         .map_err(|err| IronclawError::new(format!("whatsapp read receipt failed: {err}")))
 }
@@ -1294,87 +1313,89 @@ pub async fn send_whatsapp_artifact(
         .map_err(|err| IronclawError::new(format!("whatsapp jid parse failed: {err}")))?;
     let media_type = whatsapp_media_type_for_mime(&artifact.mime_type);
     let upload = client
-        .upload(artifact.data.clone(), media_type)
+        .upload(
+            artifact.data.clone(),
+            media_type,
+            whatsapp_rust::upload::UploadOptions::default(),
+        )
         .await
         .map_err(|err| IronclawError::new(format!("whatsapp media upload failed: {err}")))?;
     let caption = markdown_to_whatsapp(&artifact.caption)
         .chars()
         .take(1024)
         .collect::<String>();
-    let context_info = reply.map(|reply| Box::new(reply_context_info(reply)));
+    let context_info = reply.map(reply_context_info);
     let mime_type = if artifact.mime_type.trim().is_empty() {
         "application/octet-stream".to_string()
     } else {
         artifact.mime_type.clone()
     };
     let message = match media_type {
-        MediaType::Image => wa::Message {
-            image_message: Some(Box::new(wa::message::ImageMessage {
-                url: Some(upload.url),
-                direct_path: Some(upload.direct_path),
-                media_key: Some(upload.media_key),
-                file_enc_sha256: Some(upload.file_enc_sha256),
-                file_sha256: Some(upload.file_sha256),
-                file_length: Some(upload.file_length),
-                mimetype: Some(mime_type),
+        MediaType::Image => proto!(wa::Message {
+            image_message: proto!(wa::message::ImageMessage {
+                url: upload.url,
+                direct_path: upload.direct_path,
+                media_key: upload.media_key.to_vec(),
+                file_enc_sha256: upload.file_enc_sha256.to_vec(),
+                file_sha256: upload.file_sha256.to_vec(),
+                file_length: upload.file_length,
+                media_key_timestamp: upload.media_key_timestamp,
+                mimetype: mime_type,
                 caption: non_empty(caption.clone()),
-                context_info,
-                ..Default::default()
-            })),
-            ..Default::default()
-        },
-        MediaType::Video => wa::Message {
-            video_message: Some(Box::new(wa::message::VideoMessage {
-                url: Some(upload.url),
-                direct_path: Some(upload.direct_path),
-                media_key: Some(upload.media_key),
-                file_enc_sha256: Some(upload.file_enc_sha256),
-                file_sha256: Some(upload.file_sha256),
-                file_length: Some(upload.file_length),
-                mimetype: Some(mime_type),
+                context_info: context_info,
+            }),
+        }),
+        MediaType::Video => proto!(wa::Message {
+            video_message: proto!(wa::message::VideoMessage {
+                url: upload.url,
+                direct_path: upload.direct_path,
+                media_key: upload.media_key.to_vec(),
+                file_enc_sha256: upload.file_enc_sha256.to_vec(),
+                file_sha256: upload.file_sha256.to_vec(),
+                file_length: upload.file_length,
+                media_key_timestamp: upload.media_key_timestamp,
+                streaming_sidecar: upload.streaming_sidecar,
+                mimetype: mime_type,
                 caption: non_empty(caption.clone()),
-                context_info,
-                ..Default::default()
-            })),
-            ..Default::default()
-        },
-        MediaType::Audio => wa::Message {
-            audio_message: Some(Box::new(wa::message::AudioMessage {
-                url: Some(upload.url),
-                direct_path: Some(upload.direct_path),
-                media_key: Some(upload.media_key),
-                file_enc_sha256: Some(upload.file_enc_sha256),
-                file_sha256: Some(upload.file_sha256),
-                file_length: Some(upload.file_length),
-                mimetype: Some(mime_type),
-                ptt: Some(false),
-                context_info,
-                ..Default::default()
-            })),
-            ..Default::default()
-        },
-        _ => wa::Message {
-            document_message: Some(Box::new(wa::message::DocumentMessage {
-                url: Some(upload.url),
-                direct_path: Some(upload.direct_path),
-                media_key: Some(upload.media_key),
-                file_enc_sha256: Some(upload.file_enc_sha256),
-                file_sha256: Some(upload.file_sha256),
-                file_length: Some(upload.file_length),
-                mimetype: Some(mime_type),
-                file_name: Some(filename),
+                context_info: context_info,
+            }),
+        }),
+        MediaType::Audio => proto!(wa::Message {
+            audio_message: proto!(wa::message::AudioMessage {
+                url: upload.url,
+                direct_path: upload.direct_path,
+                media_key: upload.media_key.to_vec(),
+                file_enc_sha256: upload.file_enc_sha256.to_vec(),
+                file_sha256: upload.file_sha256.to_vec(),
+                file_length: upload.file_length,
+                media_key_timestamp: upload.media_key_timestamp,
+                streaming_sidecar: upload.streaming_sidecar,
+                mimetype: mime_type,
+                ptt: false,
+                context_info: context_info,
+            }),
+        }),
+        _ => proto!(wa::Message {
+            document_message: proto!(wa::message::DocumentMessage {
+                url: upload.url,
+                direct_path: upload.direct_path,
+                media_key: upload.media_key.to_vec(),
+                file_enc_sha256: upload.file_enc_sha256.to_vec(),
+                file_sha256: upload.file_sha256.to_vec(),
+                file_length: upload.file_length,
+                media_key_timestamp: upload.media_key_timestamp,
+                mimetype: mime_type,
+                file_name: filename,
                 caption: non_empty(caption.clone()),
-                context_info,
-                ..Default::default()
-            })),
-            ..Default::default()
-        },
+                context_info: context_info,
+            }),
+        }),
     };
-    let id = client
+    let result = client
         .send_message(jid, message)
         .await
         .map_err(|err| IronclawError::new(format!("whatsapp media send failed: {err}")))?;
-    remember_sent_id(id);
+    remember_sent_id(result.message_id.into_string());
     if media_type == MediaType::Audio && !artifact.caption.trim().is_empty() {
         send_whatsapp_message_with_reply(client, recipient_jid, &caption, reply).await?;
     }
@@ -1429,24 +1450,18 @@ mod tests {
     }
 
     fn text_message(text: &str) -> wa::Message {
-        wa::Message {
-            conversation: Some(text.to_string()),
-            ..Default::default()
-        }
+        wa::Message::text(text)
     }
 
     fn mention_message(mentioned: &str) -> wa::Message {
-        wa::Message {
-            extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
-                text: Some("hello".to_string()),
-                context_info: Some(Box::new(wa::ContextInfo {
+        proto!(wa::Message {
+            extended_text_message: proto!(wa::message::ExtendedTextMessage {
+                text: "hello",
+                context_info: proto!(wa::ContextInfo {
                     mentioned_jid: vec![mentioned.to_string()],
-                    ..Default::default()
-                })),
-                ..Default::default()
-            })),
-            ..Default::default()
-        }
+                }),
+            }),
+        })
     }
 
     #[test]
@@ -1478,17 +1493,11 @@ mod tests {
             false,
             false,
         );
-        direct.id = "message-1".to_string();
-        let node = build_read_receipt_node(&direct).expect("direct receipt");
-        assert_eq!(node.tag, "receipt");
-        assert_eq!(
-            node.attrs.get("to").map(String::as_str),
-            Some("15551234567@s.whatsapp.net")
-        );
-        assert_eq!(node.attrs.get("type").map(String::as_str), Some("read"));
-        assert_eq!(node.attrs.get("id").map(String::as_str), Some("message-1"));
-        assert!(node.attrs.get("t").is_some_and(|value| !value.is_empty()));
-        assert!(!node.attrs.contains_key("participant"));
+        direct.id = "message-1".into();
+        let (chat, participant, message_id) = read_receipt_parts(&direct).expect("direct receipt");
+        assert_eq!(chat.to_string(), "15551234567@s.whatsapp.net");
+        assert_eq!(message_id, "message-1");
+        assert!(participant.is_none());
 
         let mut group = info(
             "120363000000000000@g.us",
@@ -1496,10 +1505,10 @@ mod tests {
             false,
             true,
         );
-        group.id = "message-2".to_string();
-        let node = build_read_receipt_node(&group).expect("group receipt");
+        group.id = "message-2".into();
+        let (_, participant, _) = read_receipt_parts(&group).expect("group receipt");
         assert_eq!(
-            node.attrs.get("participant").map(String::as_str),
+            participant.as_ref().map(ToString::to_string).as_deref(),
             Some("15551234567@s.whatsapp.net")
         );
 
@@ -1509,7 +1518,44 @@ mod tests {
             true,
             false,
         );
-        assert!(build_read_receipt_node(&own).is_none());
+        assert!(read_receipt_parts(&own).is_none());
+    }
+
+    #[test]
+    fn dm_device_partition_excludes_exact_sender_but_keeps_companion_devices() {
+        let own_pn: Jid = "15550000000:9@s.whatsapp.net".parse().expect("own pn");
+        let own_lid: Jid = "123456789012345:9@lid".parse().expect("own lid");
+        let peer: Jid = "15551234567@s.whatsapp.net".parse().expect("peer");
+        let devices = vec![
+            peer.with_device(0),
+            peer.with_device(1),
+            own_pn.with_device(0),
+            own_pn.with_device(9),
+            own_pn.with_device(10),
+            own_lid.with_device(0),
+            own_lid.with_device(9),
+            own_lid.with_device(10),
+        ];
+
+        let resolved = wacore::send::ResolvedDmDevices::new(devices, &own_pn, Some(&own_lid));
+
+        for own in [&own_pn, &own_lid] {
+            assert!(
+                !resolved
+                    .devices()
+                    .iter()
+                    .any(|device| device.user == own.user && device.device == own.device),
+                "the sending linked device must not encrypt to itself"
+            );
+        }
+        assert!(resolved.recipient_devices().contains(&peer.with_device(0)));
+        assert!(resolved.recipient_devices().contains(&peer.with_device(1)));
+        assert!(resolved
+            .own_other_devices()
+            .contains(&own_lid.with_device(0)));
+        assert!(resolved
+            .own_other_devices()
+            .contains(&own_lid.with_device(10)));
     }
 
     #[test]
@@ -1697,17 +1743,14 @@ mod tests {
             groups: vec!["120363000000000000".to_string()],
             ..Default::default()
         };
-        let reply = wa::Message {
-            extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
-                text: Some("reply".to_string()),
-                context_info: Some(Box::new(wa::ContextInfo {
-                    participant: Some("15550000000@s.whatsapp.net".to_string()),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
+        let reply = proto!(wa::Message {
+            extended_text_message: proto!(wa::message::ExtendedTextMessage {
+                text: "reply",
+                context_info: proto!(wa::ContextInfo {
+                    participant: "15550000000@s.whatsapp.net",
+                }),
+            }),
+        });
         assert_eq!(
             admit_message(&config, &reply, &msg, Some(&own_pn()), None),
             Some("120363000000000000@g.us".to_string())
@@ -1762,17 +1805,14 @@ mod tests {
             groups: vec!["120363000000000000@g.us".to_string()],
             ..Default::default()
         };
-        let image_mention = wa::Message {
-            image_message: Some(Box::new(wa::message::ImageMessage {
-                caption: Some("look at this".to_string()),
-                context_info: Some(Box::new(wa::ContextInfo {
+        let image_mention = proto!(wa::Message {
+            image_message: proto!(wa::message::ImageMessage {
+                caption: "look at this",
+                context_info: proto!(wa::ContextInfo {
                     mentioned_jid: vec!["15550000000@s.whatsapp.net".to_string()],
-                    ..Default::default()
-                })),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
+                }),
+            }),
+        });
         assert_eq!(
             admit_message(&config, &image_mention, &msg, Some(&own_pn()), None),
             Some("120363000000000000@g.us".to_string())
@@ -1805,10 +1845,7 @@ mod tests {
             require_mention: false,
             ..Default::default()
         };
-        let msg = wa::Message {
-            conversation: Some("bot echo".to_string()),
-            ..Default::default()
-        };
+        let msg = wa::Message::text("bot echo");
         let own = own_pn();
         let info = info(
             "120363000000000000@g.us",
@@ -1849,13 +1886,9 @@ mod tests {
 
     #[test]
     fn parse_message_extended_text() {
-        let msg = wa::Message {
-            extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
-                text: Some("hello ext".to_string()),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
+        let msg = proto!(wa::Message {
+            extended_text_message: proto!(wa::message::ExtendedTextMessage { text: "hello ext" }),
+        });
         assert_eq!(
             extract_text_from_message(&msg),
             Some("hello ext".to_string())
@@ -1864,33 +1897,26 @@ mod tests {
 
     #[test]
     fn parse_media_caption_as_text() {
-        let msg = wa::Message {
-            image_message: Some(Box::new(wa::message::ImageMessage {
-                caption: Some("caption".to_string()),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
+        let msg = proto!(wa::Message {
+            image_message: proto!(wa::message::ImageMessage { caption: "caption" }),
+        });
         assert_eq!(extract_text_from_message(&msg), Some("caption".to_string()));
     }
 
     #[test]
     fn document_with_caption_wrapper_exposes_media_and_caption() {
-        let message = wa::Message {
-            document_with_caption_message: Some(Box::new(wa::message::FutureProofMessage {
-                message: Some(Box::new(wa::Message {
-                    document_message: Some(Box::new(wa::message::DocumentMessage {
-                        caption: Some("quarterly report".to_string()),
-                        mimetype: Some("application/pdf".to_string()),
-                        title: Some("report.pdf".to_string()),
-                        file_length: Some(128),
-                        ..Default::default()
-                    })),
-                    ..Default::default()
-                })),
-            })),
-            ..Default::default()
-        };
+        let message = proto!(wa::Message {
+            document_with_caption_message: proto!(wa::message::FutureProofMessage {
+                message: proto!(wa::Message {
+                    document_message: proto!(wa::message::DocumentMessage {
+                        caption: "quarterly report",
+                        mimetype: "application/pdf",
+                        title: "report.pdf",
+                        file_length: 128_u64,
+                    }),
+                }),
+            }),
+        });
         assert_eq!(
             extract_text_from_message(&message).as_deref(),
             Some("quarterly report")
@@ -1902,15 +1928,13 @@ mod tests {
 
     #[test]
     fn extracts_audio_media_metadata() {
-        let msg = wa::Message {
-            audio_message: Some(Box::new(wa::message::AudioMessage {
-                mimetype: Some("audio/ogg; codecs=opus".to_string()),
-                file_length: Some(1024),
-                ptt: Some(true),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
+        let msg = proto!(wa::Message {
+            audio_message: proto!(wa::message::AudioMessage {
+                mimetype: "audio/ogg; codecs=opus",
+                file_length: 1024_u64,
+                ptt: true,
+            }),
+        });
         let media = extract_media_from_message(&msg).expect("audio media");
         assert_eq!(media.kind(), WhatsAppMediaKind::Audio);
         assert_eq!(media.mime_type(), Some("audio/ogg; codecs=opus"));
@@ -1949,14 +1973,12 @@ mod tests {
 
     #[test]
     fn extracts_video_note_media_metadata() {
-        let msg = wa::Message {
-            ptv_message: Some(Box::new(wa::message::VideoMessage {
-                mimetype: Some("video/mp4".to_string()),
-                file_length: Some(128),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
+        let msg = proto!(wa::Message {
+            ptv_message: proto!(wa::message::VideoMessage {
+                mimetype: "video/mp4",
+                file_length: 128_u64,
+            }),
+        });
         let media = extract_media_from_message(&msg).expect("video note media");
         assert_eq!(media.kind(), WhatsAppMediaKind::Video);
         assert_eq!(media.mime_type(), Some("video/mp4"));
@@ -1965,15 +1987,13 @@ mod tests {
 
     #[test]
     fn extracts_document_media_metadata() {
-        let msg = wa::Message {
-            document_message: Some(Box::new(wa::message::DocumentMessage {
-                file_name: Some("report.pdf".to_string()),
-                mimetype: Some("application/pdf".to_string()),
-                file_length: Some(42),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
+        let msg = proto!(wa::Message {
+            document_message: proto!(wa::message::DocumentMessage {
+                file_name: "report.pdf",
+                mimetype: "application/pdf",
+                file_length: 42_u64,
+            }),
+        });
         let media = extract_media_from_message(&msg).expect("document media");
         assert_eq!(media.kind(), WhatsAppMediaKind::Document);
         assert_eq!(media.file_name(), Some("report.pdf"));
@@ -2040,20 +2060,14 @@ mod tests {
 
     #[test]
     fn quoted_message_text_is_extracted_from_context() {
-        let msg = wa::Message {
-            extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
-                text: Some("reply text".to_string()),
-                context_info: Some(Box::new(wa::ContextInfo {
-                    quoted_message: Some(Box::new(wa::Message {
-                        conversation: Some("original text".to_string()),
-                        ..Default::default()
-                    })),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
+        let msg = proto!(wa::Message {
+            extended_text_message: proto!(wa::message::ExtendedTextMessage {
+                text: "reply text",
+                context_info: proto!(wa::ContextInfo {
+                    quoted_message: wa::Message::text("original text"),
+                }),
+            }),
+        });
         assert_eq!(
             extract_quoted_text_from_message(&msg).as_deref(),
             Some("original text")
@@ -2062,22 +2076,16 @@ mod tests {
 
     #[test]
     fn quoted_media_without_caption_uses_type_placeholder() {
-        let msg = wa::Message {
-            extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
-                text: Some("reply text".to_string()),
-                context_info: Some(Box::new(wa::ContextInfo {
-                    quoted_message: Some(Box::new(wa::Message {
-                        image_message: Some(Box::new(wa::message::ImageMessage {
-                            ..Default::default()
-                        })),
-                        ..Default::default()
-                    })),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
+        let msg = proto!(wa::Message {
+            extended_text_message: proto!(wa::message::ExtendedTextMessage {
+                text: "reply text",
+                context_info: proto!(wa::ContextInfo {
+                    quoted_message: proto!(wa::Message {
+                        image_message: wa::message::ImageMessage::default(),
+                    }),
+                }),
+            }),
+        });
         assert_eq!(
             extract_quoted_text_from_message(&msg).as_deref(),
             Some("[image]")
@@ -2103,7 +2111,7 @@ mod tests {
         assert_eq!(
             context
                 .quoted_message
-                .as_ref()
+                .as_option()
                 .and_then(|message| message.conversation.as_deref()),
             Some("original")
         );

@@ -6,6 +6,6 @@ license.workspace = true
 
 [dependencies]
 core-agent-memory = { path = "../../core-agent-memory/crates/core", default-features = false }
-rusqlite = { version = "*", features = ["bundled", "load_extension", "functions"] }
+rusqlite = { version = "0.43", features = ["bundled", "load_extension", "functions"] }
 serde_json = "*"
 sha2 = "*"

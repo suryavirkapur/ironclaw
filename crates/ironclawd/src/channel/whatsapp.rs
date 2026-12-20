@@ -52,7 +52,7 @@ impl WhatsAppChannel {
         if !missing {
             return;
         }
-        let keys = [self.client.get_pn().await, self.client.get_lid().await]
+        let keys = [self.client.pn(), self.client.lid()]
             .into_iter()
             .flatten()
             .map(|jid| crate::whatsapp_user_key(&jid.to_string()))
@@ -201,8 +201,8 @@ impl Channel for WhatsAppChannel {
     async fn seed_conversation_ids(&self, state: &crate::AppState) -> Vec<String> {
         self.refresh_own_user_keys().await;
         let user_id = crate::whatsapp_default_agent(&state.host_config);
-        let own_pn = self.client.get_pn().await;
-        let own_lid = self.client.get_lid().await;
+        let own_pn = self.client.pn();
+        let own_lid = self.client.lid();
         seeded_whatsapp_conversation_ids(&state.host_config.storage.users_root, &user_id)
             .into_iter()
             .filter(|jid| {
