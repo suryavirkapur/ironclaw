@@ -204,7 +204,6 @@ docs/             guides, spec, changelog
 rootfs/ kernels/  guest image sources (build output is git-ignored)
 scripts/          build, smoke-test and demo scripts
 ui/               web dashboard served by ironclawd
-third_party/      vendored crate patches
 ```
 
 The thesis version of IronClaw (report, paper, experiments) is the
