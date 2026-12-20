@@ -43,6 +43,36 @@ pub struct IncomingWhatsAppMessage {
     pub quote_text: Option<String>,
     /// Direct message from one of `whatsapp.owner_numbers`.
     pub from_owner: bool,
+    /// Structured details when the inbound message is an emoji reaction.
+    pub reaction: Option<WhatsAppReactionInfo>,
+}
+
+/// An inbound emoji reaction to an earlier message in the conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhatsAppReactionInfo {
+    /// ID of the message the reaction targets.
+    pub target_message_id: String,
+    /// Reaction emoji; empty when the sender removed their reaction.
+    pub emoji: String,
+}
+
+impl WhatsAppReactionInfo {
+    pub fn is_removal(&self) -> bool {
+        self.emoji.trim().is_empty()
+    }
+
+    /// Compact text representation forwarded to the agent.
+    pub fn agent_text(&self) -> String {
+        if self.is_removal() {
+            format!("[Removed reaction on message {}]", self.target_message_id)
+        } else {
+            format!(
+                "[Reacted with {} to message {}]",
+                self.emoji.trim(),
+                self.target_message_id
+            )
+        }
+    }
 }
 
 /// IDs of messages this bot sent recently, so they are never fed back in.
@@ -204,6 +234,41 @@ pub async fn start_whatsapp_bot(
                         if was_sent_by_bot(&info.id) {
                             return;
                         }
+                        if let Some((target_message_id, emoji)) = extract_reaction_from_message(msg)
+                        {
+                            let own_pn = client.get_pn().await;
+                            let own_lid = client.get_lid().await;
+                            let Some(reply_jid) = admit_message(
+                                &filter_config,
+                                msg,
+                                info,
+                                own_pn.as_ref(),
+                                own_lid.as_ref(),
+                            ) else {
+                                return;
+                            };
+                            let reaction = WhatsAppReactionInfo {
+                                target_message_id,
+                                emoji,
+                            };
+                            let incoming = IncomingWhatsAppMessage {
+                                sender_jid: reply_jid,
+                                author_jid: info.source.sender.to_non_ad().to_string(),
+                                text: reaction.agent_text(),
+                                timestamp_ms: u64::try_from(info.timestamp.timestamp_millis())
+                                    .unwrap_or(0),
+                                message_id: info.id.clone(),
+                                upload: None,
+                                quoted_text: None,
+                                quote_text: None,
+                                from_owner: is_owner_sender(&filter_config, info),
+                                reaction: Some(reaction),
+                            };
+                            if tx.send(incoming).await.is_err() {
+                                tracing::warn!("whatsapp message channel closed");
+                            }
+                            return;
+                        }
                         let media = extract_media_from_message(msg);
                         let media_kind = media.as_ref().map(|media| media.kind());
                         let caption = extract_text_from_message(msg);
@@ -299,6 +364,7 @@ pub async fn start_whatsapp_bot(
                             quoted_text,
                             quote_text,
                             from_owner: is_owner_sender(&filter_config, info),
+                            reaction: None,
                         };
                         if tx.send(incoming).await.is_err() {
                             tracing::warn!("whatsapp message channel closed");
@@ -635,6 +701,23 @@ pub fn extract_media_from_message(msg: &wa::Message) -> Option<WhatsAppMediaRef<
         return Some(WhatsAppMediaRef::Sticker(message));
     }
     None
+}
+
+/// Extract an emoji reaction from a WhatsApp message as `(target message id, emoji)`.
+///
+/// Ephemeral, view-once and device-sent wrappers are unwrapped first. An empty
+/// emoji means the sender removed an earlier reaction.
+pub fn extract_reaction_from_message(msg: &wa::Message) -> Option<(String, String)> {
+    let reaction = msg.get_base_message().reaction_message.as_ref()?;
+    let target = reaction
+        .key
+        .as_ref()?
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    let emoji = reaction.text.as_deref().unwrap_or_default().trim();
+    Some((target.to_string(), emoji.to_string()))
 }
 
 /// Extract text content from a WhatsApp message. Media captions count as text.
@@ -1192,6 +1275,72 @@ fn non_empty(value: String) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
+/// Build an emoji reaction to `message_id` in `chat_jid`. An empty `emoji`
+/// removes the linked account's earlier reaction to that message.
+///
+/// `participant_jid` is the original author and is only meaningful for
+/// messages authored by someone else in a group chat; WhatsApp ignores it otherwise.
+pub(crate) fn build_reaction_message(
+    chat_jid: &str,
+    message_id: &str,
+    participant_jid: Option<&str>,
+    is_from_me: bool,
+    emoji: &str,
+    sender_timestamp_ms: i64,
+) -> wa::Message {
+    let participant = participant_jid
+        .map(str::trim)
+        .filter(|jid| !jid.is_empty() && !is_from_me)
+        .map(str::to_string);
+    wa::Message {
+        reaction_message: Some(wa::message::ReactionMessage {
+            key: Some(wa::MessageKey {
+                remote_jid: Some(chat_jid.to_string()),
+                from_me: Some(is_from_me),
+                id: Some(message_id.to_string()),
+                participant,
+            }),
+            text: Some(emoji.trim().to_string()),
+            sender_timestamp_ms: Some(sender_timestamp_ms),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Send (or, with an empty emoji, remove) an emoji reaction to a message.
+pub async fn send_whatsapp_reaction(
+    client: &Client,
+    recipient_jid: &str,
+    message_id: &str,
+    participant_jid: Option<&str>,
+    is_from_me: bool,
+    emoji: &str,
+) -> Result<(), IronclawError> {
+    if message_id.trim().is_empty() {
+        return Err(IronclawError::new(
+            "whatsapp reaction requires a target message id",
+        ));
+    }
+    let jid: Jid = recipient_jid
+        .parse()
+        .map_err(|err| IronclawError::new(format!("whatsapp jid parse failed: {err}")))?;
+    let message = build_reaction_message(
+        &jid.to_non_ad().to_string(),
+        message_id.trim(),
+        participant_jid,
+        is_from_me,
+        emoji,
+        chrono::Utc::now().timestamp_millis(),
+    );
+    let id = client
+        .send_message(jid, message)
+        .await
+        .map_err(|err| IronclawError::new(format!("whatsapp reaction failed: {err}")))?;
+    remember_sent_id(id);
+    Ok(())
+}
+
 pub async fn send_whatsapp_typing(
     client: &Client,
     recipient_jid: &str,
@@ -1243,22 +1392,34 @@ pub async fn mark_whatsapp_read(client: &Client, info: &MessageInfo) -> Result<(
         .map_err(|err| IronclawError::new(format!("whatsapp read receipt failed: {err}")))
 }
 
-pub fn whatsapp_media_type_for_mime(mime_type: &str) -> MediaType {
-    let mime = mime_type
+fn normalized_mime(mime_type: &str) -> String {
+    mime_type
         .split(';')
         .next()
         .unwrap_or_default()
         .trim()
-        .to_ascii_lowercase();
-    if matches!(mime.as_str(), "image/jpeg" | "image/png") {
+        .to_ascii_lowercase()
+}
+
+/// WebP images are sent as WhatsApp stickers.
+pub fn is_sticker_mime(mime_type: &str) -> bool {
+    normalized_mime(mime_type) == "image/webp"
+}
+
+pub fn whatsapp_media_type_for_mime(mime_type: &str) -> MediaType {
+    let mime = normalized_mime(mime_type);
+    if is_sticker_mime(&mime) {
+        MediaType::Sticker
+    } else if matches!(mime.as_str(), "image/jpeg" | "image/png") {
         MediaType::Image
     } else if mime.starts_with("video/") {
         MediaType::Video
     } else if mime.starts_with("audio/") {
         MediaType::Audio
     } else {
-        // WhatsApp image messages are reliably rendered as JPEG/PNG. Other
-        // image formats (notably SVG) are safer as document attachments.
+        // WhatsApp image messages are reliably rendered as JPEG/PNG and
+        // stickers as WebP. Other image formats (notably SVG) are safer as
+        // document attachments.
         MediaType::Document
     }
 }
@@ -1307,7 +1468,37 @@ pub async fn send_whatsapp_artifact(
     } else {
         artifact.mime_type.clone()
     };
-    let message = match media_type {
+    let message = build_artifact_media_message(
+        media_type,
+        upload,
+        mime_type,
+        filename,
+        &caption,
+        context_info,
+    );
+    let id = client
+        .send_message(jid, message)
+        .await
+        .map_err(|err| IronclawError::new(format!("whatsapp media send failed: {err}")))?;
+    remember_sent_id(id);
+    // Audio notes and stickers cannot carry a caption; send it as a follow-up.
+    if matches!(media_type, MediaType::Audio | MediaType::Sticker)
+        && !artifact.caption.trim().is_empty()
+    {
+        send_whatsapp_message_with_reply(client, recipient_jid, &caption, reply).await?;
+    }
+    Ok(())
+}
+
+fn build_artifact_media_message(
+    media_type: MediaType,
+    upload: whatsapp_rust::upload::UploadResponse,
+    mime_type: String,
+    filename: String,
+    caption: &str,
+    context_info: Option<Box<wa::ContextInfo>>,
+) -> wa::Message {
+    match media_type {
         MediaType::Image => wa::Message {
             image_message: Some(Box::new(wa::message::ImageMessage {
                 url: Some(upload.url),
@@ -1317,7 +1508,7 @@ pub async fn send_whatsapp_artifact(
                 file_sha256: Some(upload.file_sha256),
                 file_length: Some(upload.file_length),
                 mimetype: Some(mime_type),
-                caption: non_empty(caption.clone()),
+                caption: non_empty(caption.to_string()),
                 context_info,
                 ..Default::default()
             })),
@@ -1332,7 +1523,7 @@ pub async fn send_whatsapp_artifact(
                 file_sha256: Some(upload.file_sha256),
                 file_length: Some(upload.file_length),
                 mimetype: Some(mime_type),
-                caption: non_empty(caption.clone()),
+                caption: non_empty(caption.to_string()),
                 context_info,
                 ..Default::default()
             })),
@@ -1353,6 +1544,21 @@ pub async fn send_whatsapp_artifact(
             })),
             ..Default::default()
         },
+        MediaType::Sticker => wa::Message {
+            sticker_message: Some(Box::new(wa::message::StickerMessage {
+                url: Some(upload.url),
+                direct_path: Some(upload.direct_path),
+                media_key: Some(upload.media_key),
+                file_enc_sha256: Some(upload.file_enc_sha256),
+                file_sha256: Some(upload.file_sha256),
+                file_length: Some(upload.file_length),
+                mimetype: Some("image/webp".to_string()),
+                media_key_timestamp: Some(chrono::Utc::now().timestamp()),
+                context_info,
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
         _ => wa::Message {
             document_message: Some(Box::new(wa::message::DocumentMessage {
                 url: Some(upload.url),
@@ -1363,22 +1569,13 @@ pub async fn send_whatsapp_artifact(
                 file_length: Some(upload.file_length),
                 mimetype: Some(mime_type),
                 file_name: Some(filename),
-                caption: non_empty(caption.clone()),
+                caption: non_empty(caption.to_string()),
                 context_info,
                 ..Default::default()
             })),
             ..Default::default()
         },
-    };
-    let id = client
-        .send_message(jid, message)
-        .await
-        .map_err(|err| IronclawError::new(format!("whatsapp media send failed: {err}")))?;
-    remember_sent_id(id);
-    if media_type == MediaType::Audio && !artifact.caption.trim().is_empty() {
-        send_whatsapp_message_with_reply(client, recipient_jid, &caption, reply).await?;
     }
-    Ok(())
 }
 
 fn user_error_detail(err: &IronclawError) -> String {
@@ -2145,6 +2342,195 @@ mod tests {
             whatsapp_media_type_for_mime("application/pdf"),
             MediaType::Document
         );
+    }
+
+    #[test]
+    fn webp_artifacts_are_sent_as_stickers() {
+        assert!(is_sticker_mime("image/webp"));
+        assert!(is_sticker_mime("IMAGE/WEBP; charset=binary"));
+        assert!(!is_sticker_mime("image/png"));
+        assert_eq!(
+            whatsapp_media_type_for_mime("image/webp"),
+            MediaType::Sticker
+        );
+        assert_eq!(whatsapp_media_type_for_mime("image/jpeg"), MediaType::Image);
+        assert_eq!(
+            whatsapp_media_type_for_mime("image/gif"),
+            MediaType::Document
+        );
+    }
+
+    fn fake_upload() -> whatsapp_rust::upload::UploadResponse {
+        whatsapp_rust::upload::UploadResponse {
+            url: "https://mmg.whatsapp.net/sticker".to_string(),
+            direct_path: "/v/t62/sticker".to_string(),
+            media_key: vec![1; 32],
+            file_enc_sha256: vec![2; 32],
+            file_sha256: vec![3; 32],
+            file_length: 42,
+        }
+    }
+
+    #[test]
+    fn webp_sticker_message_carries_upload_metadata_and_reply_context() {
+        let reply = ReplyReference {
+            message_id: "MSG1".to_string(),
+            sender_id: "15551234567@s.whatsapp.net".to_string(),
+            conversation_id: "15551234567@s.whatsapp.net".to_string(),
+            quoted_text: Some("hi".to_string()),
+        };
+        let message = build_artifact_media_message(
+            MediaType::Sticker,
+            fake_upload(),
+            "image/webp".to_string(),
+            "sticker.webp".to_string(),
+            "ignored caption",
+            Some(Box::new(reply_context_info(&reply))),
+        );
+        assert!(message.document_message.is_none());
+        assert!(message.image_message.is_none());
+        let sticker = message.sticker_message.as_deref().expect("sticker message");
+        assert_eq!(sticker.mimetype.as_deref(), Some("image/webp"));
+        assert_eq!(
+            sticker.url.as_deref(),
+            Some("https://mmg.whatsapp.net/sticker")
+        );
+        assert_eq!(sticker.direct_path.as_deref(), Some("/v/t62/sticker"));
+        assert_eq!(sticker.media_key.as_deref(), Some(&[1_u8; 32][..]));
+        assert_eq!(sticker.file_enc_sha256.as_deref(), Some(&[2_u8; 32][..]));
+        assert_eq!(sticker.file_sha256.as_deref(), Some(&[3_u8; 32][..]));
+        assert_eq!(sticker.file_length, Some(42));
+        assert_eq!(
+            sticker
+                .context_info
+                .as_deref()
+                .and_then(|context| context.stanza_id.as_deref()),
+            Some("MSG1")
+        );
+        // Round trip through inbound extraction sees it as a sticker.
+        let inbound = extract_media_from_message(&message).expect("media");
+        assert_eq!(inbound.kind(), WhatsAppMediaKind::Sticker);
+    }
+
+    #[test]
+    fn svg_artifact_stays_a_document() {
+        let media_type = whatsapp_media_type_for_mime("image/svg+xml");
+        let message = build_artifact_media_message(
+            media_type,
+            fake_upload(),
+            "image/svg+xml".to_string(),
+            "logo.svg".to_string(),
+            "a logo",
+            None,
+        );
+        assert!(message.sticker_message.is_none());
+        let document = message.document_message.as_deref().expect("document");
+        assert_eq!(document.file_name.as_deref(), Some("logo.svg"));
+        assert_eq!(document.caption.as_deref(), Some("a logo"));
+    }
+
+    #[test]
+    fn reaction_message_targets_key_and_sets_timestamp() {
+        let message = build_reaction_message(
+            "120363000000000000@g.us",
+            "TARGET1",
+            Some("15551234567@s.whatsapp.net"),
+            false,
+            " 👍 ",
+            1_700_000_000_000,
+        );
+        let reaction = message.reaction_message.expect("reaction");
+        assert_eq!(reaction.text.as_deref(), Some("👍"));
+        assert_eq!(reaction.sender_timestamp_ms, Some(1_700_000_000_000));
+        let key = reaction.key.expect("key");
+        assert_eq!(key.remote_jid.as_deref(), Some("120363000000000000@g.us"));
+        assert_eq!(key.id.as_deref(), Some("TARGET1"));
+        assert_eq!(key.from_me, Some(false));
+        assert_eq!(
+            key.participant.as_deref(),
+            Some("15551234567@s.whatsapp.net")
+        );
+    }
+
+    #[test]
+    fn empty_emoji_reaction_removes_and_own_messages_have_no_participant() {
+        let message = build_reaction_message(
+            "15551234567@s.whatsapp.net",
+            "TARGET2",
+            Some("15550000000@s.whatsapp.net"),
+            true,
+            "",
+            5,
+        );
+        let reaction = message.reaction_message.expect("reaction");
+        assert_eq!(reaction.text.as_deref(), Some(""));
+        let key = reaction.key.expect("key");
+        assert_eq!(key.from_me, Some(true));
+        assert_eq!(key.participant, None);
+    }
+
+    fn reaction_wrapper(id: Option<&str>, emoji: Option<&str>) -> wa::Message {
+        wa::Message {
+            reaction_message: Some(wa::message::ReactionMessage {
+                key: Some(wa::MessageKey {
+                    remote_jid: Some("15551234567@s.whatsapp.net".to_string()),
+                    from_me: Some(true),
+                    id: id.map(str::to_string),
+                    participant: None,
+                }),
+                text: emoji.map(str::to_string),
+                sender_timestamp_ms: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn extracts_inbound_reactions_and_removals() {
+        assert_eq!(
+            extract_reaction_from_message(&reaction_wrapper(Some("ABC"), Some("❤️"))),
+            Some(("ABC".to_string(), "❤️".to_string()))
+        );
+        assert_eq!(
+            extract_reaction_from_message(&reaction_wrapper(Some("ABC"), Some(""))),
+            Some(("ABC".to_string(), String::new()))
+        );
+        assert_eq!(
+            extract_reaction_from_message(&reaction_wrapper(Some("ABC"), None)),
+            Some(("ABC".to_string(), String::new()))
+        );
+        assert_eq!(
+            extract_reaction_from_message(&reaction_wrapper(None, Some("👍"))),
+            None
+        );
+        assert_eq!(extract_reaction_from_message(&text_message("hello")), None);
+        // Ephemeral wrappers are unwrapped.
+        let ephemeral = wa::Message {
+            ephemeral_message: Some(Box::new(wa::message::FutureProofMessage {
+                message: Some(Box::new(reaction_wrapper(Some("EPH"), Some("😂")))),
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_reaction_from_message(&ephemeral),
+            Some(("EPH".to_string(), "😂".to_string()))
+        );
+    }
+
+    #[test]
+    fn reaction_agent_text_describes_add_and_removal() {
+        let added = WhatsAppReactionInfo {
+            target_message_id: "ABC".to_string(),
+            emoji: "👍".to_string(),
+        };
+        assert_eq!(added.agent_text(), "[Reacted with 👍 to message ABC]");
+        let removed = WhatsAppReactionInfo {
+            target_message_id: "ABC".to_string(),
+            emoji: String::new(),
+        };
+        assert!(removed.is_removal());
+        assert_eq!(removed.agent_text(), "[Removed reaction on message ABC]");
     }
     #[test]
     fn transcription_endpoint_appends_openai_compatible_path() {

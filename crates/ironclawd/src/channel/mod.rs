@@ -79,6 +79,17 @@ pub(crate) trait Channel: Send + Sync {
         .await
     }
 
+    /// React to the message referenced by `reply` with `emoji`; an empty emoji
+    /// removes an earlier reaction. Channels without reactions ignore it.
+    async fn send_reaction(
+        &self,
+        _conversation_id: &str,
+        _reply: &ReplyReference,
+        _emoji: &str,
+    ) -> Result<(), IronclawError> {
+        Ok(())
+    }
+
     fn is_allowed(&self, sender_id: &str) -> bool;
 
     fn transcript_file_name(&self) -> &'static str {
@@ -548,16 +559,40 @@ async fn handle_channel_text_once<C: Channel>(
 
     let host_allowed_tools = allowed_tools_for_agent(state, &session.user_id);
     if state.execution_mode == RuntimeExecutionMode::HostOnly {
-        if incoming.upload.is_some() {
-            return Err(IronclawError::new(
-                "file analysis requires a Firecracker guest",
-            ));
+        let mut turn_text = incoming_agent_text(incoming);
+        if let Some(upload) = incoming.upload.as_ref() {
+            let staged = host_workspace_root(&session.user_id)
+                .and_then(|root| stage_host_upload(&root, upload, channel.max_upload_bytes()));
+            match staged {
+                Ok(staged) => {
+                    turn_text = with_host_upload_note(&turn_text, &staged);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "{} host upload staging failed user_id={}: {err}",
+                        channel.name(),
+                        session.user_id
+                    );
+                    let message = format!(
+                        "I couldn't save your file for analysis: {}",
+                        user_error_detail(&err)
+                    );
+                    send_channel_text(
+                        channel,
+                        &session.conversation_id,
+                        &message,
+                        incoming.reply.as_ref(),
+                    )
+                    .await?;
+                    return Ok(message);
+                }
+            }
         }
         let output = run_host_turn(
             state,
             &session.user_id,
             &host_allowed_tools,
-            &incoming_agent_text(incoming),
+            &turn_text,
             Some(history),
         )
         .await?;
@@ -589,6 +624,177 @@ async fn handle_channel_text_once<C: Channel>(
         incoming.reply.as_ref(),
     )
     .await
+}
+
+const HOST_UPLOAD_DIR: &str = "uploads";
+const HOST_UPLOAD_MAX_NAME_CHARS: usize = 120;
+
+/// An inbound upload saved into the host workspace for host-only turns.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StagedHostUpload {
+    /// Path relative to the host workspace root, as host file tools expect.
+    pub relative_path: String,
+    pub absolute_path: std::path::PathBuf,
+    pub mime_type: String,
+    pub size_bytes: u64,
+}
+
+/// Host workspace used by host-only tools (`data/users/<user_id>/host-workspace`).
+fn host_workspace_root(user_id: &str) -> Result<std::path::PathBuf, IronclawError> {
+    let mut components = std::path::Path::new(user_id).components();
+    let single_normal = matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if !single_normal {
+        return Err(IronclawError::new("agent id is not a safe workspace name"));
+    }
+    Ok(std::path::PathBuf::from("data")
+        .join("users")
+        .join(user_id)
+        .join("host-workspace"))
+}
+
+/// Reduce an uploaded filename to a safe single path component. Names with
+/// directory separators or parent references are rejected outright rather than
+/// silently flattened.
+fn sanitize_host_upload_filename(filename: &str) -> Result<String, IronclawError> {
+    let trimmed = filename.trim();
+    if trimmed.contains(['/', '\\', '\0']) || trimmed == "." || trimmed == ".." {
+        return Err(IronclawError::new("uploaded filename is invalid"));
+    }
+    let sanitized = trimmed
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let sanitized = sanitized.trim_start_matches('.');
+    let sanitized = if sanitized.chars().count() > HOST_UPLOAD_MAX_NAME_CHARS {
+        // Keep the extension so host tools can still infer the file type.
+        let extension = std::path::Path::new(sanitized)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .filter(|ext| ext.len() <= 16)
+            .map(|ext| format!(".{ext}"))
+            .unwrap_or_default();
+        let stem_chars = HOST_UPLOAD_MAX_NAME_CHARS - extension.len();
+        format!(
+            "{}{extension}",
+            sanitized.chars().take(stem_chars).collect::<String>()
+        )
+    } else {
+        sanitized.to_string()
+    };
+    if sanitized.is_empty() || sanitized.chars().all(|character| character == '_') {
+        return Ok("upload.bin".to_string());
+    }
+    Ok(sanitized)
+}
+
+/// Save validated upload bytes to `<workspace_root>/uploads/<sanitized name>`.
+///
+/// The destination directory is canonicalized and must stay inside the
+/// workspace root, and files are created exclusively (never following or
+/// overwriting an existing entry); name collisions get a numeric suffix.
+pub(crate) fn stage_host_upload(
+    workspace_root: &std::path::Path,
+    upload: &UploadedFile,
+    max_bytes: u64,
+) -> Result<StagedHostUpload, IronclawError> {
+    use std::io::Write;
+
+    validate_inbound_upload_within(upload, max_bytes.min(crate::MAX_INBOUND_FILE_BYTES as u64))?;
+    let filename = sanitize_host_upload_filename(&upload.filename)?;
+    let upload_dir = workspace_root.join(HOST_UPLOAD_DIR);
+    std::fs::create_dir_all(&upload_dir)
+        .map_err(|err| IronclawError::new(format!("create upload directory failed: {err}")))?;
+    let canonical_root = workspace_root
+        .canonicalize()
+        .map_err(|err| IronclawError::new(format!("resolve host workspace failed: {err}")))?;
+    let canonical_dir = upload_dir
+        .canonicalize()
+        .map_err(|err| IronclawError::new(format!("resolve upload directory failed: {err}")))?;
+    if !canonical_dir.starts_with(&canonical_root) {
+        return Err(IronclawError::new(
+            "upload directory escapes the host workspace",
+        ));
+    }
+
+    let path = std::path::Path::new(&filename);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("upload")
+        .to_string();
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| format!(".{ext}"))
+        .unwrap_or_default();
+    for attempt in 0..1000u32 {
+        let candidate = if attempt == 0 {
+            filename.clone()
+        } else {
+            format!("{stem}-{attempt}{extension}")
+        };
+        let destination = canonical_dir.join(&candidate);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&destination) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(IronclawError::new(format!("save upload failed: {err}")));
+            }
+        };
+        if let Err(err) = file.write_all(&upload.data).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&destination);
+            return Err(IronclawError::new(format!("save upload failed: {err}")));
+        }
+        let mime_type = if upload.mime_type.trim().is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            upload.mime_type.trim().to_string()
+        };
+        return Ok(StagedHostUpload {
+            relative_path: format!("{HOST_UPLOAD_DIR}/{candidate}"),
+            absolute_path: destination,
+            mime_type,
+            size_bytes: upload.data.len() as u64,
+        });
+    }
+    Err(IronclawError::new(
+        "too many uploads with the same filename",
+    ))
+}
+
+fn with_host_upload_note(text: &str, staged: &StagedHostUpload) -> String {
+    let note = format!(
+        "[Attached file saved in the host workspace at {} ({}, {} bytes). Inspect it with the available host tools.]",
+        staged.relative_path, staged.mime_type, staged.size_bytes
+    );
+    if text.trim().is_empty() {
+        note
+    } else {
+        format!("{text}\n\n{note}")
+    }
+}
+
+fn user_error_detail(err: &IronclawError) -> String {
+    let raw = err.to_string();
+    let detail = raw.strip_prefix("ironclawd error: ").unwrap_or(&raw);
+    detail.lines().next().unwrap_or(detail).trim().to_string()
 }
 
 pub(crate) async fn ensure_channel_session_transport(
@@ -1051,6 +1257,116 @@ mod tests {
         fn is_allowed(&self, sender_id: &str) -> bool {
             sender_id == "owner"
         }
+    }
+
+    fn upload_named(filename: &str, data: &[u8]) -> UploadedFile {
+        UploadedFile {
+            filename: filename.to_string(),
+            mime_type: "application/pdf".to_string(),
+            data: data.to_vec(),
+            prompt: String::new(),
+        }
+    }
+
+    #[test]
+    fn host_upload_filenames_are_sanitized_and_traversal_is_rejected() {
+        assert_eq!(
+            sanitize_host_upload_filename("report final.pdf").expect("name"),
+            "report_final.pdf"
+        );
+        assert_eq!(
+            sanitize_host_upload_filename(".hidden.txt").expect("name"),
+            "hidden.txt"
+        );
+        assert_eq!(
+            sanitize_host_upload_filename("😀").expect("name"),
+            "upload.bin"
+        );
+        for bad in [
+            "../../etc/passwd",
+            "..",
+            ".",
+            "a/b.txt",
+            "..\\x.txt",
+            "nul\0.txt",
+        ] {
+            assert!(
+                sanitize_host_upload_filename(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        let long = format!("{}.pdf", "a".repeat(400));
+        let truncated = sanitize_host_upload_filename(&long).expect("name");
+        assert_eq!(truncated.chars().count(), HOST_UPLOAD_MAX_NAME_CHARS);
+        assert!(truncated.ends_with(".pdf"));
+    }
+
+    #[test]
+    fn host_upload_is_staged_inside_workspace_without_overwriting() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("host-workspace");
+        std::fs::create_dir_all(&root).expect("workspace");
+
+        let first =
+            stage_host_upload(&root, &upload_named("scan.pdf", b"one"), 1024).expect("stage first");
+        assert_eq!(first.relative_path, "uploads/scan.pdf");
+        assert_eq!(first.mime_type, "application/pdf");
+        assert_eq!(first.size_bytes, 3);
+        assert_eq!(std::fs::read(&first.absolute_path).expect("read"), b"one");
+        assert!(first
+            .absolute_path
+            .starts_with(root.canonicalize().expect("canonical root")));
+
+        let second = stage_host_upload(&root, &upload_named("scan.pdf", b"two"), 1024)
+            .expect("stage second");
+        assert_eq!(second.relative_path, "uploads/scan-1.pdf");
+        assert_eq!(std::fs::read(&first.absolute_path).expect("read"), b"one");
+        assert_eq!(std::fs::read(&second.absolute_path).expect("read"), b"two");
+
+        let note = with_host_upload_note("what is this?", &second);
+        assert!(note.starts_with("what is this?\n\n[Attached file saved"));
+        assert!(note.contains("uploads/scan-1.pdf (application/pdf, 3 bytes)"));
+    }
+
+    #[test]
+    fn host_upload_staging_rejects_traversal_oversize_and_escaping_dirs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("host-workspace");
+        std::fs::create_dir_all(&root).expect("workspace");
+        assert!(stage_host_upload(&root, &upload_named("../escape.txt", b"x"), 1024).is_err());
+        assert!(stage_host_upload(&root, &upload_named("big.bin", &[0; 16]), 8).is_err());
+        assert!(!temp.path().join("escape.txt").exists());
+
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("outside");
+            std::fs::create_dir_all(&outside).expect("outside");
+            let linked_root = temp.path().join("linked-workspace");
+            std::fs::create_dir_all(&linked_root).expect("linked workspace");
+            std::os::unix::fs::symlink(&outside, linked_root.join(HOST_UPLOAD_DIR))
+                .expect("symlink uploads");
+            let err = stage_host_upload(&linked_root, &upload_named("x.txt", b"x"), 1024)
+                .expect_err("symlinked upload dir must be rejected");
+            assert!(err.to_string().contains("escapes the host workspace"));
+            assert!(!outside.join("x.txt").exists());
+        }
+    }
+
+    #[test]
+    fn host_workspace_root_requires_single_safe_component() {
+        assert_eq!(
+            host_workspace_root("owner").expect("root"),
+            std::path::PathBuf::from("data/users/owner/host-workspace")
+        );
+        assert!(host_workspace_root("../owner").is_err());
+        assert!(host_workspace_root("a/b").is_err());
+        assert!(host_workspace_root("").is_err());
+    }
+
+    #[tokio::test]
+    async fn default_send_reaction_is_a_noop() {
+        let reply = ReplyReference::default();
+        assert!(MockChannel.send_reaction("c", &reply, "👍").await.is_ok());
     }
 
     #[test]
