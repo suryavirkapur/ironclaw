@@ -192,6 +192,16 @@ pub fn tool_spec(name: &str) -> ToolSpec {
                 &["artifact_id"],
             ),
         ),
+        "whatsapp_react" => (
+            "React to a WhatsApp message with an emoji. Defaults to the user's latest inbound message in this conversation; pass an empty emoji to remove a previous reaction.",
+            object(
+                json!({
+                    "emoji": {"type": "string", "description": "Single emoji to react with, or an empty string to remove the reaction"},
+                    "message_id": {"type": "string", "description": "Optional WhatsApp message id to react to; defaults to the message being answered"}
+                }),
+                &["emoji"],
+            ),
+        ),
         _ => (
             "Run an allowlisted custom tool inside the Firecracker guest.",
             object(json!({"input": {"type": "string"}}), &["input"]),
@@ -249,6 +259,7 @@ mod tests {
             "delegate_task",
             "await_task",
             "import_artifact",
+            "whatsapp_react",
         ] {
             let spec = tool_spec(name);
             assert_eq!(spec.name, name);
@@ -264,5 +275,16 @@ mod tests {
         assert!(!names.iter().any(|name| name == "bash"));
         assert!(names.iter().any(|name| name == "browser"));
         assert!(names.iter().any(|name| name == "browser_action"));
+    }
+
+    #[test]
+    fn whatsapp_react_requires_emoji_and_allows_optional_message_id() {
+        let spec = tool_spec("whatsapp_react");
+        assert_eq!(spec.parameters["required"], json!(["emoji"]));
+        assert_eq!(
+            spec.parameters["properties"]["message_id"]["type"],
+            "string"
+        );
+        assert_eq!(spec.parameters["additionalProperties"], false);
     }
 }

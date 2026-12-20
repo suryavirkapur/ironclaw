@@ -1,7 +1,7 @@
 use super::{Channel, IncomingMessage, ReplyReference};
 use crate::whatsapp::{
     markdown_to_whatsapp, send_whatsapp_artifact, send_whatsapp_message_with_reply,
-    send_whatsapp_typing, start_whatsapp_bot, IncomingWhatsAppMessage,
+    send_whatsapp_reaction, send_whatsapp_typing, start_whatsapp_bot, IncomingWhatsAppMessage,
 };
 use crate::{IronclawError, MAX_INBOUND_FILE_BYTES};
 use common::config::HostWhatsAppConfig;
@@ -116,26 +116,7 @@ impl Channel for WhatsAppChannel {
     async fn recv(&mut self) -> Option<IncomingMessage> {
         let incoming = self.rx.recv().await?;
         self.refresh_own_user_keys().await;
-        let inbound_reply_context = incoming
-            .quoted_text
-            .as_deref()
-            .and_then(format_inbound_reply_context);
-        let reply = ReplyReference {
-            message_id: incoming.message_id.clone(),
-            sender_id: incoming.author_jid.clone(),
-            conversation_id: incoming.sender_jid.clone(),
-            quoted_text: incoming.quote_text.clone(),
-        };
-        let converted = IncomingMessage {
-            sender_id: incoming.author_jid,
-            conversation_id: incoming.sender_jid,
-            text: incoming.text,
-            timestamp_ms: incoming.timestamp_ms,
-            upload: incoming.upload,
-            reply_context: inbound_reply_context,
-            reply: Some(reply),
-        };
-        Some(converted)
+        Some(incoming_channel_message(incoming))
     }
 
     async fn send_text(
@@ -160,6 +141,30 @@ impl Channel for WhatsAppChannel {
             artifact,
             reply,
             self.config.max_media_bytes,
+        )
+        .await
+    }
+
+    async fn send_reaction(
+        &self,
+        conversation_id: &str,
+        reply: &ReplyReference,
+        emoji: &str,
+    ) -> Result<(), IronclawError> {
+        self.refresh_own_user_keys().await;
+        let own_keys = self
+            .own_user_keys
+            .lock()
+            .map(|keys| keys.clone())
+            .unwrap_or_default();
+        let target = reaction_target(conversation_id, reply, &own_keys);
+        send_whatsapp_reaction(
+            &self.client,
+            conversation_id,
+            &target.message_id,
+            target.participant_jid.as_deref(),
+            target.is_from_me,
+            emoji,
         )
         .await
     }
@@ -220,6 +225,63 @@ impl Channel for WhatsAppChannel {
 
     fn error_message(&self, err: &IronclawError) -> String {
         whatsapp_error_message(err)
+    }
+}
+
+fn incoming_channel_message(incoming: IncomingWhatsAppMessage) -> IncomingMessage {
+    let inbound_reply_context = incoming
+        .quoted_text
+        .as_deref()
+        .and_then(format_inbound_reply_context);
+    // A reaction is not a quotable message: replying to its stanza id would
+    // render as an unavailable quote, so reaction turns answer unquoted.
+    let reply = incoming.reaction.is_none().then(|| ReplyReference {
+        message_id: incoming.message_id.clone(),
+        sender_id: incoming.author_jid.clone(),
+        conversation_id: incoming.sender_jid.clone(),
+        quoted_text: incoming.quote_text.clone(),
+    });
+    IncomingMessage {
+        sender_id: incoming.author_jid,
+        conversation_id: incoming.sender_jid,
+        text: incoming.text,
+        timestamp_ms: incoming.timestamp_ms,
+        upload: incoming.upload,
+        reply_context: inbound_reply_context,
+        reply,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ReactionTarget {
+    message_id: String,
+    participant_jid: Option<String>,
+    is_from_me: bool,
+}
+
+/// Resolve the `MessageKey` details for reacting to `reply` in `conversation_id`.
+///
+/// Mirrors WhatsApp's key rules: a message authored by the linked account is
+/// `from_me` with no participant; another author's message in a group carries
+/// that author as the participant; direct-chat messages never set one.
+fn reaction_target(
+    conversation_id: &str,
+    reply: &ReplyReference,
+    own_user_keys: &[String],
+) -> ReactionTarget {
+    let author = reply.sender_id.trim();
+    let author_key = crate::whatsapp_user_key(author);
+    let is_from_me = !author_key.is_empty() && own_user_keys.contains(&author_key);
+    let is_group = conversation_id
+        .parse::<Jid>()
+        .map(|jid| jid.is_group())
+        .unwrap_or_else(|_| conversation_id.ends_with("@g.us"));
+    let participant_jid =
+        (is_group && !is_from_me && !author.is_empty()).then(|| author.to_string());
+    ReactionTarget {
+        message_id: reply.message_id.trim().to_string(),
+        participant_jid,
+        is_from_me,
     }
 }
 
@@ -444,6 +506,76 @@ mod tests {
             "other-agent",
         )
         .is_none());
+    }
+
+    fn reply(message_id: &str, sender_id: &str, conversation_id: &str) -> ReplyReference {
+        ReplyReference {
+            message_id: message_id.to_string(),
+            sender_id: sender_id.to_string(),
+            conversation_id: conversation_id.to_string(),
+            quoted_text: None,
+        }
+    }
+
+    #[test]
+    fn reaction_target_sets_participant_only_for_others_in_groups() {
+        let own = vec!["15550000000".to_string(), "99999".to_string()];
+        let group = "120363000000000000@g.us";
+        assert_eq!(
+            reaction_target(
+                group,
+                &reply("M1", "15551234567@s.whatsapp.net", group),
+                &own
+            ),
+            ReactionTarget {
+                message_id: "M1".to_string(),
+                participant_jid: Some("15551234567@s.whatsapp.net".to_string()),
+                is_from_me: false,
+            }
+        );
+        assert_eq!(
+            reaction_target(group, &reply("M2", "99999@lid", group), &own),
+            ReactionTarget {
+                message_id: "M2".to_string(),
+                participant_jid: None,
+                is_from_me: true,
+            }
+        );
+        let direct = "15551234567@s.whatsapp.net";
+        assert_eq!(
+            reaction_target(direct, &reply("M3", direct, direct), &own),
+            ReactionTarget {
+                message_id: "M3".to_string(),
+                participant_jid: None,
+                is_from_me: false,
+            }
+        );
+        let self_chat = "15550000000@s.whatsapp.net";
+        assert!(reaction_target(self_chat, &reply("M4", self_chat, self_chat), &own).is_from_me);
+    }
+
+    #[test]
+    fn reaction_messages_pass_through_recv_without_quote_reference() {
+        let reaction = crate::whatsapp::WhatsAppReactionInfo {
+            target_message_id: "ABC".to_string(),
+            emoji: "👍".to_string(),
+        };
+        let incoming = IncomingWhatsAppMessage {
+            sender_jid: "15551234567@s.whatsapp.net".to_string(),
+            author_jid: "15551234567@s.whatsapp.net".to_string(),
+            text: reaction.agent_text(),
+            timestamp_ms: 1,
+            message_id: "R1".to_string(),
+            upload: None,
+            quoted_text: None,
+            quote_text: None,
+            reaction: Some(reaction),
+        };
+        let converted = incoming_channel_message(incoming);
+        assert_eq!(converted.text, "[Reacted with 👍 to message ABC]");
+        assert!(converted.reply.is_none());
+        assert!(converted.upload.is_none());
+        assert_eq!(converted.conversation_id, "15551234567@s.whatsapp.net");
     }
 
     #[test]
