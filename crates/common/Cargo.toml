@@ -12,7 +12,7 @@ prost = "*"
 serde = { version = "*", features = ["derive"] }
 serde_json = "*"
 thiserror = "*"
-tokio = { version = "*", features = ["sync", "io-util", "net", "time"] }
+tokio = { version = "*", features = ["macros", "rt", "sync", "io-util", "net", "time"] }
 tracing = "*"
 tracing-subscriber = { version = "*", features = ["env-filter", "fmt"] }
 znskr-firecracker = { git = "https://github.com/suryavirkapur/znskr-firecracker", optional = true }

@@ -1,8 +1,7 @@
 use super::{
-    initialize_scheduler_schema, load_jobs, run_job, run_job_by_id, scheduler_tick, upsert_job,
-    CronField, CronSchedule, SchedulerPaths,
+    initialize_scheduler_schema, load_jobs, recover_interrupted_jobs, run_job, run_job_by_id,
+    scheduler_tick, upsert_job, CronField, CronSchedule, SchedulerPaths,
 };
-use chrono::Timelike;
 use common::config::JobDefinition;
 use rusqlite::Connection;
 
@@ -69,12 +68,7 @@ async fn scheduler_marks_due_job_triggered() {
     std::fs::create_dir_all(root.join("db")).expect("create db dir");
 
     let jobs_path = cron_dir.join("jobs.toml");
-    let now = chrono::Utc::now();
-    let jobs = format!(
-        "jobs = [{{ id = 'job1', schedule = '{} {} * * *', task = 'echo hi' }}]\n",
-        now.minute(),
-        now.hour()
-    );
+    let jobs = "jobs = [{ id = 'job1', schedule = '* * * * *', task = 'echo hi' }]\n".to_string();
     std::fs::write(&jobs_path, jobs).expect("write jobs");
 
     let conn = Connection::open(&db_path).expect("open db");
@@ -123,12 +117,8 @@ async fn scheduled_job_runs_only_after_host_request() {
     std::fs::create_dir_all(root.join("db")).expect("create db dir");
 
     let jobs_path = cron_dir.join("jobs.toml");
-    let now = chrono::Utc::now();
-    let jobs = format!(
-        "jobs = [{{ id = 'job2', schedule = '{} {} * * *', task = 'echo host-run' }}]\n",
-        now.minute(),
-        now.hour()
-    );
+    let jobs =
+        "jobs = [{ id = 'job2', schedule = '* * * * *', task = 'echo host-run' }]\n".to_string();
     std::fs::write(&jobs_path, jobs).expect("write jobs");
 
     let paths = SchedulerPaths {
@@ -163,6 +153,114 @@ async fn scheduled_job_runs_only_after_host_request() {
         }
     }
     assert_eq!(count, 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn running_job_is_not_retriggered_by_scheduler_ticks() {
+    let root = std::env::temp_dir().join(format!(
+        "irowclaw-scheduler-running-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("cron")).expect("create cron dir");
+    std::fs::create_dir_all(root.join("db")).expect("create db dir");
+    std::fs::create_dir_all(root.join("logs")).expect("create logs dir");
+
+    let jobs_path = root.join("cron").join("jobs.toml");
+    std::fs::write(
+        &jobs_path,
+        "jobs = [{ id = 'long-running', schedule = '* * * * *', task = 'sleep 1; echo done' }]\n",
+    )
+    .expect("write jobs");
+    let paths = SchedulerPaths {
+        jobs_path,
+        logs_dir: root.join("logs"),
+        db_path: root.join("db").join("ironclaw.db"),
+    };
+    let job = JobDefinition {
+        id: "long-running".to_string(),
+        schedule: "* * * * *".to_string(),
+        description: None,
+        task: "sleep 1; echo done".to_string(),
+    };
+    let initial = scheduler_tick(&paths).await.expect("initial tick");
+    assert_eq!(initial, vec!["long-running".to_string()]);
+
+    let running_paths = paths.clone();
+    let running_job = job.clone();
+    let running = tokio::spawn(async move { run_job(&running_paths, &running_job).await });
+    let mut running_state = false;
+    for _ in 0..50 {
+        let conn = Connection::open(&paths.db_path).expect("open state db");
+        let status: String = conn
+            .query_row(
+                "select status from scheduler_state where job_id = 'long-running'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("state row");
+        if status == "running" {
+            running_state = true;
+            break;
+        }
+        drop(conn);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(running_state, "job did not enter running state");
+
+    let duplicate = scheduler_tick(&paths).await.expect("duplicate tick");
+    assert!(
+        duplicate.is_empty(),
+        "running job was retriggered: {duplicate:?}"
+    );
+    let outcome = running
+        .await
+        .expect("join running job")
+        .expect("run long job");
+    assert!(outcome.ok);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn interrupted_trigger_is_requeued_on_runtime_start() {
+    let root = std::env::temp_dir().join(format!(
+        "irowclaw-scheduler-recovery-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("cron")).expect("create cron dir");
+    std::fs::create_dir_all(root.join("db")).expect("create db dir");
+    std::fs::create_dir_all(root.join("logs")).expect("create logs dir");
+
+    let jobs_path = root.join("cron").join("jobs.toml");
+    std::fs::write(
+        &jobs_path,
+        "jobs = [{ id = 'recover-me', schedule = '* * * * *', task = 'echo recovered' }]
+",
+    )
+    .expect("write jobs");
+    let paths = SchedulerPaths {
+        jobs_path,
+        logs_dir: root.join("logs"),
+        db_path: root.join("db").join("ironclaw.db"),
+    };
+    let initial = scheduler_tick(&paths).await.expect("initial tick");
+    assert_eq!(initial, vec!["recover-me".to_string()]);
+
+    let stale_due_ms = chrono::Utc::now().timestamp_millis() - 120_000;
+    let conn = Connection::open(&paths.db_path).expect("open state db");
+    conn.execute(
+        "update scheduler_state set next_run_ms = ?1 where job_id = 'recover-me'",
+        [stale_due_ms],
+    )
+    .expect("make recovered occurrence stale");
+    drop(conn);
+
+    let recovered = recover_interrupted_jobs(&paths.db_path).expect("recover interrupted jobs");
+    assert_eq!(recovered, 1);
+    let retriggered = scheduler_tick(&paths).await.expect("recovery tick");
+    assert_eq!(retriggered, vec!["recover-me".to_string()]);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -230,7 +328,7 @@ async fn run_job_records_failed_status_when_command_fails() {
         id: "job-fail".to_string(),
         schedule: "* * * * *".to_string(),
         description: None,
-        task: "exit 2".to_string(),
+        task: "echo problem-detail >&2; exit 2".to_string(),
     };
     let outcome = match run_job(&paths, &job).await {
         Ok(value) => value,
@@ -238,6 +336,7 @@ async fn run_job_records_failed_status_when_command_fails() {
     };
     assert!(!outcome.ok);
     assert!(!outcome.log_ref.is_empty());
+    assert!(outcome.stderr.contains("problem-detail"));
 
     let conn = match Connection::open(&db_path) {
         Ok(value) => value,

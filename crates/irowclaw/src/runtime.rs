@@ -78,8 +78,17 @@ impl Tool for WasmGuestTool {
 
 impl Runtime {
     pub fn load(config_path: &Path) -> Result<Self, IrowclawError> {
-        let config = load_guest_config(config_path)?;
-        let brain = BrainPaths::new(default_brain_root());
+        Self::load_with_brain_root(config_path, default_brain_root())
+    }
+
+    pub fn load_with_brain_root(
+        config_path: &Path,
+        brain_root: PathBuf,
+    ) -> Result<Self, IrowclawError> {
+        let mut config = load_guest_config(config_path)?;
+        let brain = BrainPaths::new(brain_root);
+        config.scheduler.jobs_path =
+            remap_brain_anchor_path(&config.scheduler.jobs_path, &brain.root);
         brain.ensure_dirs()?;
         let db = Connection::open(&brain.db_path)
             .map_err(|err| IrowclawError::new(format!("db open failed: {err}")))?;
@@ -383,15 +392,26 @@ fn truncate_text(input: &str, max_chars: usize) -> String {
 }
 
 pub async fn run_with_transport<T: Transport + 'static>(
-    mut transport: T,
+    transport: T,
     config_path: PathBuf,
 ) -> Result<(), IrowclawError> {
-    let mut runtime = Runtime::load(&config_path)?;
+    run_with_transport_in_brain_root(transport, config_path, default_brain_root()).await
+}
+
+pub async fn run_with_transport_in_brain_root<T: Transport + 'static>(
+    mut transport: T,
+    config_path: PathBuf,
+    brain_root: PathBuf,
+) -> Result<(), IrowclawError> {
+    let mut runtime = Runtime::load_with_brain_root(&config_path, brain_root)?;
     let scheduler_paths = SchedulerPaths {
         jobs_path: runtime.config.scheduler.jobs_path.clone(),
         logs_dir: runtime.brain.logs.clone(),
         db_path: runtime.brain.db_path.clone(),
     };
+    if let Err(err) = scheduler::recover_interrupted_jobs(&scheduler_paths.db_path) {
+        eprintln!("irowclaw scheduler recovery failed: {err}");
+    }
     let (scheduler_tx, mut scheduler_rx) = mpsc::channel::<scheduler::SchedulerTrigger>(64);
     let scheduler_task = scheduler::spawn_scheduler(scheduler_paths.clone(), scheduler_tx);
     let power_state_path = runtime.brain.config.join("agent_state.toml");
@@ -657,12 +677,18 @@ pub async fn run_with_transport<T: Transport + 'static>(
                     let run_result = scheduler::run_job_by_id(&scheduler_paths, &req.input).await;
                     let (ok, output) = match run_result {
                         Ok(result) => {
-                            let output = if result.stdout.trim().is_empty() {
-                                result.log_ref
+                            let stdout = result.stdout.trim();
+                            let stderr = result.stderr.trim();
+                            let output = if !stdout.is_empty() && !stderr.is_empty() {
+                                format!("stdout:\n{stdout}\nstderr:\n{stderr}")
+                            } else if !stdout.is_empty() {
+                                stdout.to_string()
+                            } else if !stderr.is_empty() {
+                                stderr.to_string()
                             } else {
-                                result.stdout
+                                result.log_ref
                             };
-                            (result.ok, output)
+                            (result.ok, truncate_observation(&output))
                         }
                         Err(err) => (false, err.to_string()),
                     };
@@ -1132,6 +1158,22 @@ fn artifact_mime_type(filename: &str) -> Option<&'static str> {
         Some("image/jpeg")
     } else if lower.ends_with(".svg") {
         Some("image/svg+xml")
+    } else if lower.ends_with(".gif") {
+        Some("image/gif")
+    } else if lower.ends_with(".webp") {
+        Some("image/webp")
+    } else if lower.ends_with(".mp4") {
+        Some("video/mp4")
+    } else if lower.ends_with(".mov") {
+        Some("video/quicktime")
+    } else if lower.ends_with(".mp3") {
+        Some("audio/mpeg")
+    } else if lower.ends_with(".ogg") || lower.ends_with(".opus") {
+        Some("audio/ogg")
+    } else if lower.ends_with(".wav") {
+        Some("audio/wav")
+    } else if lower.ends_with(".m4a") {
+        Some("audio/mp4")
     } else if lower.ends_with(".pdf") {
         Some("application/pdf")
     } else if lower.ends_with(".tex") {
@@ -1818,6 +1860,15 @@ fn load_guest_config(path: &Path) -> Result<GuestConfig, IrowclawError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(GuestConfig::default()),
         Err(err) => Err(IrowclawError::new(format!("config read failed: {err}"))),
     }
+}
+
+fn remap_brain_anchor_path(path: &Path, brain_root: &Path) -> PathBuf {
+    // In a real guest /mnt/brain is the per-VM brain mount. When the runtime is
+    // hosted in-process with an explicit sandbox root, interpret that same
+    // anchor as the sandbox rather than as a shared host-wide absolute path.
+    path.strip_prefix("/mnt/brain")
+        .map(|suffix| brain_root.join(suffix))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn default_brain_root() -> PathBuf {

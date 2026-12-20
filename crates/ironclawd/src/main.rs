@@ -2,6 +2,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 
 mod api;
 mod auth_transport;
+mod channel;
 mod daemon;
 mod host_home;
 mod host_tools;
@@ -28,7 +29,7 @@ use common::firecracker::{FirecrackerManager, FirecrackerManagerConfig};
 use common::firecracker::{StubVmManager, VmConfig, VmInstance, VmManager};
 use common::logging::{init_logging, LoggingConfig, LoggingHandle};
 use common::proto::ironclaw::{
-    agent_control, message_envelope, AgentControl, Artifact, MessageEnvelope, UploadedFile,
+    agent_control, message_envelope, AgentControl, MessageEnvelope, UploadedFile,
 };
 use common::slack::{parse_slack_message, SlackResponse, SlackUrlVerification};
 use daemon::GatewayCommand;
@@ -53,7 +54,6 @@ use soul_guard::{
     decide_approval, has_pending_approval_for_user, list_pending_approvals, run_monitor,
     soul_guard_db_path, SoulDecision,
 };
-use std::cmp::min;
 use std::collections::HashMap;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
@@ -63,10 +63,7 @@ use tokio::task::JoinHandle;
 use whatsapp::should_enable_whatsapp;
 
 static UI_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../ui");
-const TELEGRAM_CHUNK_MAX_CHARS: usize = 4096;
 const MAX_INBOUND_FILE_BYTES: usize = 8 * 1024 * 1024;
-const CHANNEL_TRANSCRIPT_MAX_TURNS: usize = 50;
-const TELEGRAM_RETRY_MAX_ATTEMPTS: usize = 2;
 const MEMORY_RETRIEVAL_LIMIT: usize = 10;
 const MEMORY_PROMPT_BUDGET_CHARS: usize = 3200;
 const IDLE_CHECK_SECONDS: u64 = 10;
@@ -147,9 +144,9 @@ async fn run_server(
         return run_no_bind_daemon().await;
     }
 
-    let run_telegram = should_enable_telegram(&config);
+    let run_telegram = channel::telegram::should_enable_telegram(&config);
     let telegram_settings = if run_telegram {
-        Some(TelegramSettings::from_config(&config)?)
+        Some(channel::telegram::TelegramSettings::from_config(&config)?)
     } else {
         None
     };
@@ -224,21 +221,33 @@ async fn run_server(
     });
 
     let mut telegram_task = if let Some(settings) = telegram_settings {
-        let telegram_state = state.clone();
-        let rx = shutdown_rx.clone();
-        Some(tokio::spawn(async move {
-            run_telegram_loop(telegram_state, settings, rx).await
-        }))
+        if let Err(err) = ensure_channel_allowed(&state, "telegram") {
+            tracing::warn!("telegram disabled by channel allowlist: {err}");
+            None
+        } else {
+            let telegram_state = state.clone();
+            let rx = shutdown_rx.clone();
+            Some(tokio::spawn(async move {
+                let channel = channel::telegram::TelegramChannel::new(settings)?;
+                channel::run_channel_loop(telegram_state, channel, rx).await
+            }))
+        }
     } else {
         None
     };
 
     let mut whatsapp_task = if let Some(wa_config) = whatsapp_config {
-        let whatsapp_state = state.clone();
-        let rx = shutdown_rx.clone();
-        Some(tokio::spawn(async move {
-            run_whatsapp_loop(whatsapp_state, wa_config, rx).await
-        }))
+        if let Err(err) = ensure_channel_allowed(&state, "whatsapp") {
+            tracing::warn!("whatsapp disabled by channel allowlist: {err}");
+            None
+        } else {
+            let whatsapp_state = state.clone();
+            let rx = shutdown_rx.clone();
+            Some(tokio::spawn(async move {
+                let channel = channel::whatsapp::WhatsAppChannel::start(wa_config).await?;
+                channel::run_channel_loop(whatsapp_state, channel, rx).await
+            }))
+        }
     } else {
         None
     };
@@ -420,16 +429,17 @@ async fn join_optional_task(
     task: &mut Option<JoinHandle<Result<(), IronclawError>>>,
     name: &str,
 ) -> Result<(), IronclawError> {
-    if let Some(handle) = task.take() {
-        match handle.await {
-            Ok(value) => value,
-            Err(err) => Err(IronclawError::new(format!(
-                "{name} task join failed: {err}"
-            ))),
-        }
-    } else {
-        std::future::pending::<Result<(), IronclawError>>().await
+    if task.is_none() {
+        return std::future::pending::<Result<(), IronclawError>>().await;
     }
+    let result = match task.as_mut().expect("task presence checked").await {
+        Ok(value) => value,
+        Err(err) => Err(IronclawError::new(format!(
+            "{name} task join failed: {err}"
+        ))),
+    };
+    task.take();
+    result
 }
 
 async fn await_shutdown(
@@ -888,7 +898,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, query: WsQuery) {
         user_id,
         session_id
     );
-    let (vm_instance, guest_transport) = match start_vm_pair(&state, &user_id).await {
+    let (vm_instance, guest_transport) = match start_vm_pair(&state, &user_id, &user_id).await {
         Ok(pair) => pair,
         Err(err) => {
             tracing::error!("vm start failed: {err}");
@@ -923,10 +933,12 @@ async fn handle_socket(socket: WebSocket, state: AppState, query: WsQuery) {
                 if let Err(err) = std::fs::create_dir_all(&brain_root) {
                     tracing::warn!("create brain root failed: {err}");
                 }
-                std::env::set_var("IRONCLAW_BRAIN_ROOT", &brain_root);
-
-                if let Err(err) =
-                    irowclaw::runtime::run_with_transport(guest_transport, guest_config_path).await
+                if let Err(err) = irowclaw::runtime::run_with_transport_in_brain_root(
+                    guest_transport,
+                    guest_config_path,
+                    brain_root,
+                )
+                .await
                 {
                     tracing::error!("guest runtime failed: {err}");
                 }
@@ -1430,14 +1442,6 @@ async fn handle_guest_job_trigger(
     trigger: common::proto::ironclaw::JobTrigger,
     source: &str,
 ) -> Result<String, IronclawError> {
-    tracing::debug!(
-        "job trigger route source={} user_id={} session_id={} job_id={} guest_sleeping={}",
-        source,
-        user_id,
-        session_id,
-        trigger.job_id,
-        *guest_sleeping
-    );
     if *guest_sleeping {
         tracing::debug!(
             "job trigger route source={} user_id={} session_id={} action=wake",
@@ -1458,52 +1462,87 @@ async fn handle_guest_job_trigger(
         *guest_sleeping = false;
     }
 
-    let call_id = *msg_id;
-    *msg_id = msg_id.saturating_add(1);
-    tracing::debug!(
-        "job trigger route source={} user_id={} session_id={} action=run_scheduled_job job_id={} call_id={}",
-        source,
-        user_id,
-        session_id,
-        trigger.job_id,
-        call_id
-    );
-    let (status_text, notification) =
-        match run_scheduled_job_via_guest(transport, user_id, session_id, call_id, &trigger.job_id)
-            .await
+    let mut pending_triggers = std::collections::VecDeque::from([trigger]);
+    let mut notifications = Vec::new();
+    while let Some(trigger) = pending_triggers.pop_front() {
+        tracing::debug!(
+            "job trigger route source={} user_id={} session_id={} job_id={} guest_sleeping={}",
+            source,
+            user_id,
+            session_id,
+            trigger.job_id,
+            *guest_sleeping
+        );
+        let call_id = *msg_id;
+        *msg_id = msg_id.saturating_add(1);
+        tracing::debug!(
+            "job trigger route source={} user_id={} session_id={} action=run_scheduled_job job_id={} call_id={}",
+            source,
+            user_id,
+            session_id,
+            trigger.job_id,
+            call_id
+        );
+        let (status_text, notification) = match run_scheduled_job_via_guest(
+            transport,
+            user_id,
+            session_id,
+            call_id,
+            &trigger.job_id,
+        )
+        .await
         {
-            Ok(output) => ("success", output),
+            Ok(run) => {
+                pending_triggers.extend(run.triggered_jobs);
+                let status = if run.ok { "success" } else { "failed" };
+                let output = if run.output.trim().is_empty() && !run.ok {
+                    "scheduled job failed".to_string()
+                } else {
+                    run.output
+                };
+                (status, output)
+            }
             Err(err) => {
                 tracing::error!("scheduled job execution failed: {err}");
                 ("failed", "scheduled job failed".to_string())
             }
         };
 
-    let status_envelope = MessageEnvelope {
-        user_id: user_id.to_string(),
-        session_id: session_id.to_string(),
-        msg_id: *msg_id,
-        timestamp_ms: now_ms().unwrap_or(0),
-        cap_token: String::new(),
-        payload: Some(message_envelope::Payload::JobStatus(
-            common::proto::ironclaw::JobStatus {
-                job_id: trigger.job_id,
-                status: status_text.to_string(),
-            },
-        )),
-    };
-    *msg_id = msg_id.saturating_add(1);
-    transport
-        .send(status_envelope)
-        .await
-        .map_err(|err| IronclawError::new(format!("job status send failed: {err}")))?;
-    tracing::debug!(
-        "job trigger route source={} user_id={} session_id={} action=status_sent",
-        source,
-        user_id,
-        session_id
-    );
-    Ok(notification)
+        let status_envelope = MessageEnvelope {
+            user_id: user_id.to_string(),
+            session_id: session_id.to_string(),
+            msg_id: *msg_id,
+            timestamp_ms: now_ms().unwrap_or(0),
+            cap_token: String::new(),
+            payload: Some(message_envelope::Payload::JobStatus(
+                common::proto::ironclaw::JobStatus {
+                    job_id: trigger.job_id,
+                    status: status_text.to_string(),
+                },
+            )),
+        };
+        *msg_id = msg_id.saturating_add(1);
+        transport
+            .send(status_envelope)
+            .await
+            .map_err(|err| IronclawError::new(format!("job status send failed: {err}")))?;
+        tracing::debug!(
+            "job trigger route source={} user_id={} session_id={} action=status_sent",
+            source,
+            user_id,
+            session_id
+        );
+        if !notification.trim().is_empty() {
+            notifications.push(notification);
+        }
+    }
+    Ok(notifications.join("\n\n"))
+}
+
+struct ScheduledJobRun {
+    ok: bool,
+    output: String,
+    triggered_jobs: Vec<common::proto::ironclaw::JobTrigger>,
 }
 
 async fn run_scheduled_job_via_guest(
@@ -1512,7 +1551,7 @@ async fn run_scheduled_job_via_guest(
     session_id: &str,
     call_id: u64,
     job_id: &str,
-) -> Result<String, IronclawError> {
+) -> Result<ScheduledJobRun, IronclawError> {
     transport
         .send(MessageEnvelope {
             user_id: user_id.to_string(),
@@ -1531,6 +1570,7 @@ async fn run_scheduled_job_via_guest(
         .await
         .map_err(|err| IronclawError::new(format!("scheduled job send failed: {err}")))?;
 
+    let mut triggered_jobs = Vec::new();
     loop {
         let message = transport
             .recv()
@@ -1539,13 +1579,21 @@ async fn run_scheduled_job_via_guest(
         let Some(envelope) = message else {
             return Err(IronclawError::new("scheduled job channel closed"));
         };
-        if let Some(message_envelope::Payload::ToolCallResponse(resp)) = envelope.payload {
-            if resp.call_id == call_id {
-                if resp.ok {
-                    return Ok(resp.output);
-                }
-                return Ok("failed".to_string());
+        match envelope.payload {
+            Some(message_envelope::Payload::ToolCallResponse(resp)) if resp.call_id == call_id => {
+                return Ok(ScheduledJobRun {
+                    ok: resp.ok,
+                    output: resp.output,
+                    triggered_jobs,
+                });
             }
+            Some(message_envelope::Payload::JobTrigger(trigger)) => {
+                triggered_jobs.push(trigger);
+            }
+            Some(other) => {
+                tracing::warn!("ignored unexpected payload while scheduled job ran: {other:?}");
+            }
+            None => {}
         }
     }
 }
@@ -1553,21 +1601,22 @@ async fn run_scheduled_job_via_guest(
 async fn start_vm_pair(
     state: &AppState,
     user_id: &str,
+    runtime_id: &str,
 ) -> Result<(VmInstance, Option<common::transport::LocalTransport>), IronclawError> {
     let vm_running = state
         .vm_manager
-        .is_vm_running(user_id)
+        .is_vm_running(runtime_id)
         .await
         .map_err(|err| IronclawError::new(err.to_string()))?;
     tracing::debug!(
-        "channel route user_id={} event=vm_lookup running={}",
-        user_id,
+        "channel route runtime_id={} event=vm_lookup running={}",
+        runtime_id,
         vm_running
     );
-    let brain_path = brain_ext4_path(&state.host_config.storage.users_root, user_id)?;
+    let brain_path = brain_ext4_path(&state.host_config.storage.users_root, runtime_id)?;
     let allowed_domains = state.host_config.security.network.allowed_domains.clone();
     let config = VmConfig {
-        user_id: user_id.to_string(),
+        user_id: runtime_id.to_string(),
         brain_path,
         allowed_domains,
     };
@@ -1577,8 +1626,9 @@ async fn start_vm_pair(
                 .start_vm_with_guest(config)
                 .map_err(|err| IronclawError::new(err.to_string()))?;
             tracing::debug!(
-                "channel route user_id={} event=vm_spawned mode=local_guest",
-                user_id
+                "channel route user_id={} runtime_id={} event=vm_spawned mode=local_guest",
+                user_id,
+                runtime_id
             );
             return Ok((instance, Some(guest)));
         }
@@ -1589,8 +1639,9 @@ async fn start_vm_pair(
         .await
         .map_err(|err| IronclawError::new(err.to_string()))?;
     tracing::debug!(
-        "channel route user_id={} event=vm_spawned mode=firecracker",
-        user_id
+        "channel route user_id={} runtime_id={} event=vm_spawned mode=firecracker",
+        user_id,
+        runtime_id
     );
     Ok((instance, None))
 }
@@ -1667,7 +1718,8 @@ async fn dispatch_farm_task(state: &AppState, task: &FarmTask) -> Result<(), Iro
         )));
     }
 
-    let (vm_instance, guest_transport) = start_vm_pair(state, &task.assignee).await?;
+    let (vm_instance, guest_transport) =
+        start_vm_pair(state, &task.assignee, &task.assignee).await?;
     let vm_guard = FarmVmStopGuard::new(state.vm_manager.clone(), task.assignee.clone());
     let mut transport = vm_instance.transport;
     if state.local_guest {
@@ -1681,10 +1733,13 @@ async fn dispatch_farm_task(state: &AppState, task: &FarmTask) -> Result<(), Iro
             let guest_config_path = (*state.guest_config_path).clone();
             std::fs::create_dir_all(&brain_root)
                 .map_err(|err| IronclawError::new(format!("create brain root failed: {err}")))?;
-            std::env::set_var("IRONCLAW_BRAIN_ROOT", &brain_root);
             tokio::spawn(async move {
-                if let Err(err) =
-                    irowclaw::runtime::run_with_transport(guest_transport, guest_config_path).await
+                if let Err(err) = irowclaw::runtime::run_with_transport_in_brain_root(
+                    guest_transport,
+                    guest_config_path,
+                    brain_root,
+                )
+                .await
                 {
                     tracing::error!("farm guest runtime failed: {err}");
                 }
@@ -2323,23 +2378,6 @@ fn load_memory_block(
     Ok(build_memory_block(&memories, budget_chars))
 }
 
-fn summarize_telegram_session_memory(
-    state: &AppState,
-    session: &TelegramSession,
-) -> Result<(), IronclawError> {
-    let conn = open_memory_db(state, &session.user_id)?;
-    let user_messages = session.transcript.user_messages();
-    let _ = maybe_summarize_session(
-        &conn,
-        &session.user_id,
-        &session.session_id,
-        &user_messages,
-        now_ms().unwrap_or(0),
-    )
-    .map_err(|err| IronclawError::new(format!("memory summarize failed: {err}")))?;
-    Ok(())
-}
-
 enum MemoryCommand {
     Remember(String),
     Pins,
@@ -2450,10 +2488,17 @@ fn decode_websocket_upload(data: &[u8]) -> Result<UploadedFile, IronclawError> {
 }
 
 fn validate_inbound_upload(upload: &UploadedFile) -> Result<(), IronclawError> {
-    if upload.data.len() > MAX_INBOUND_FILE_BYTES {
+    validate_inbound_upload_within(upload, MAX_INBOUND_FILE_BYTES as u64)
+}
+
+fn validate_inbound_upload_within(
+    upload: &UploadedFile,
+    max_bytes: u64,
+) -> Result<(), IronclawError> {
+    if upload.data.len() as u64 > max_bytes {
         return Err(IronclawError::new(format!(
             "file exceeds {} byte upload limit",
-            MAX_INBOUND_FILE_BYTES
+            max_bytes
         )));
     }
     let valid_filename = StdPath::new(&upload.filename)
@@ -3212,838 +3257,6 @@ async fn run_host_turn(
     }
 }
 
-fn should_enable_telegram(config: &HostConfig) -> bool {
-    if std::env::args().any(|arg| arg == "--telegram") {
-        return true;
-    }
-    config.telegram.enabled
-}
-
-#[derive(Clone)]
-struct TelegramSettings {
-    bot_token: String,
-    owner_chat_id: i64,
-    poll_timeout_seconds: u64,
-    offset_file: PathBuf,
-}
-
-impl TelegramSettings {
-    fn from_config(config: &HostConfig) -> Result<Self, IronclawError> {
-        let bot_token = std::env::var("TELEGRAM_BOT_TOKEN")
-            .ok()
-            .or_else(|| config.telegram.bot_token.clone())
-            .ok_or_else(|| IronclawError::new("telegram enabled but bot token is missing"))?;
-        let owner_chat_id = std::env::var("OWNER_TELEGRAM_CHAT_ID")
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .or(config.telegram.owner_chat_id)
-            .ok_or_else(|| {
-                IronclawError::new("telegram enabled but owner telegram chat id is missing")
-            })?;
-        let poll_timeout_seconds = if config.telegram.poll_timeout_seconds == 0 {
-            30
-        } else {
-            config.telegram.poll_timeout_seconds
-        };
-        Ok(Self {
-            bot_token,
-            owner_chat_id,
-            poll_timeout_seconds,
-            offset_file: PathBuf::from("data/telegram.offset"),
-        })
-    }
-}
-
-#[derive(Clone)]
-struct TelegramClient {
-    bot_token: String,
-    client: reqwest::Client,
-}
-
-#[derive(Deserialize)]
-struct TelegramApiResponse<T> {
-    ok: bool,
-    result: T,
-}
-
-#[derive(Clone, Deserialize)]
-struct TelegramUpdate {
-    update_id: i64,
-    message: Option<TelegramMessage>,
-}
-
-#[derive(Clone, Deserialize)]
-struct TelegramMessage {
-    text: Option<String>,
-    caption: Option<String>,
-    document: Option<TelegramDocument>,
-    chat: TelegramChat,
-}
-
-#[derive(Clone, Deserialize)]
-struct TelegramDocument {
-    file_id: String,
-    file_name: Option<String>,
-    mime_type: Option<String>,
-    file_size: Option<u64>,
-}
-
-#[derive(Clone, Deserialize)]
-struct TelegramChat {
-    id: i64,
-}
-
-#[derive(Deserialize)]
-struct TelegramFile {
-    file_path: Option<String>,
-}
-
-#[derive(Serialize)]
-struct TelegramGetUpdatesRequest<'a> {
-    offset: i64,
-    timeout: u64,
-    allowed_updates: &'a [&'a str],
-}
-
-#[derive(Serialize)]
-struct TelegramSendMessageRequest<'a> {
-    chat_id: i64,
-    text: &'a str,
-    parse_mode: &'static str,
-}
-
-impl TelegramClient {
-    fn new(bot_token: String) -> Self {
-        Self {
-            bot_token,
-            client: reqwest::Client::new(),
-        }
-    }
-
-    async fn get_updates(
-        &self,
-        offset: i64,
-        timeout: u64,
-    ) -> Result<Vec<TelegramUpdate>, IronclawError> {
-        let request = TelegramGetUpdatesRequest {
-            offset,
-            timeout,
-            allowed_updates: &["message"],
-        };
-        let response = self
-            .client
-            .post(self.url("getUpdates"))
-            .json(&request)
-            .send()
-            .await
-            .map_err(|err| {
-                IronclawError::new(format!("telegram getupdates request failed: {err}"))
-            })?;
-        let response = response
-            .error_for_status()
-            .map_err(|err| IronclawError::new(format!("telegram getupdates failed: {err}")))?;
-        let body: TelegramApiResponse<Vec<TelegramUpdate>> =
-            response.json().await.map_err(|err| {
-                IronclawError::new(format!("telegram getupdates decode failed: {err}"))
-            })?;
-        if !body.ok {
-            return Err(IronclawError::new("telegram getupdates returned not ok"));
-        }
-        Ok(body.result)
-    }
-
-    async fn download_document(
-        &self,
-        document: &TelegramDocument,
-        prompt: &str,
-    ) -> Result<UploadedFile, IronclawError> {
-        if document
-            .file_size
-            .is_some_and(|size| size > MAX_INBOUND_FILE_BYTES as u64)
-        {
-            return Err(IronclawError::new(format!(
-                "file exceeds {} byte upload limit",
-                MAX_INBOUND_FILE_BYTES
-            )));
-        }
-        let response = self
-            .client
-            .post(self.url("getFile"))
-            .json(&serde_json::json!({"file_id": document.file_id}))
-            .send()
-            .await
-            .map_err(|err| IronclawError::new(format!("telegram getfile request failed: {err}")))?
-            .error_for_status()
-            .map_err(|err| IronclawError::new(format!("telegram getfile failed: {err}")))?;
-        let body: TelegramApiResponse<TelegramFile> = response
-            .json()
-            .await
-            .map_err(|err| IronclawError::new(format!("telegram getfile decode failed: {err}")))?;
-        if !body.ok {
-            return Err(IronclawError::new("telegram getfile returned not ok"));
-        }
-        let file_path = body
-            .result
-            .file_path
-            .ok_or_else(|| IronclawError::new("telegram getfile omitted file path"))?;
-        let response = self
-            .client
-            .get(format!(
-                "https://api.telegram.org/file/bot{}/{}",
-                self.bot_token, file_path
-            ))
-            .send()
-            .await
-            .map_err(|err| IronclawError::new(format!("telegram file download failed: {err}")))?
-            .error_for_status()
-            .map_err(|err| IronclawError::new(format!("telegram file download failed: {err}")))?;
-        if response
-            .content_length()
-            .is_some_and(|size| size > MAX_INBOUND_FILE_BYTES as u64)
-        {
-            return Err(IronclawError::new(format!(
-                "file exceeds {} byte upload limit",
-                MAX_INBOUND_FILE_BYTES
-            )));
-        }
-        let data = response
-            .bytes()
-            .await
-            .map_err(|err| IronclawError::new(format!("telegram file read failed: {err}")))?
-            .to_vec();
-        let filename = document
-            .file_name
-            .as_deref()
-            .or_else(|| {
-                StdPath::new(&file_path)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-            })
-            .unwrap_or("upload.bin")
-            .to_string();
-        let upload = UploadedFile {
-            filename,
-            mime_type: document
-                .mime_type
-                .clone()
-                .unwrap_or_else(|| "application/octet-stream".to_string()),
-            data,
-            prompt: prompt.to_string(),
-        };
-        validate_inbound_upload(&upload)?;
-        Ok(upload)
-    }
-
-    async fn send_message(&self, chat_id: i64, text: &str) -> Result<(), IronclawError> {
-        let request = TelegramSendMessageRequest {
-            chat_id,
-            text,
-            parse_mode: "HTML",
-        };
-        let response = self
-            .client
-            .post(self.url("sendMessage"))
-            .json(&request)
-            .send()
-            .await
-            .map_err(|err| {
-                IronclawError::new(format!("telegram sendmessage request failed: {err}"))
-            })?;
-        let response = response
-            .error_for_status()
-            .map_err(|err| IronclawError::new(format!("telegram sendmessage failed: {err}")))?;
-        let body: TelegramApiResponse<serde_json::Value> =
-            response.json().await.map_err(|err| {
-                IronclawError::new(format!("telegram sendmessage decode failed: {err}"))
-            })?;
-        if !body.ok {
-            return Err(IronclawError::new("telegram sendmessage returned not ok"));
-        }
-        Ok(())
-    }
-
-    async fn send_artifact(&self, chat_id: i64, artifact: &Artifact) -> Result<(), IronclawError> {
-        const TELEGRAM_ARTIFACT_MAX_BYTES: usize = 8 * 1024 * 1024;
-        if artifact.data.len() > TELEGRAM_ARTIFACT_MAX_BYTES {
-            return Err(IronclawError::new("artifact exceeds Telegram size limit"));
-        }
-        let is_photo = matches!(artifact.mime_type.as_str(), "image/png" | "image/jpeg");
-        let method = if is_photo {
-            "sendPhoto"
-        } else {
-            "sendDocument"
-        };
-        let field = if is_photo { "photo" } else { "document" };
-        let filename = StdPath::new(&artifact.filename)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| IronclawError::new("artifact filename is invalid"))?;
-        let part = reqwest::multipart::Part::bytes(artifact.data.clone())
-            .file_name(filename.to_string())
-            .mime_str(&artifact.mime_type)
-            .map_err(|err| IronclawError::new(format!("artifact MIME failed: {err}")))?;
-        let mut form = reqwest::multipart::Form::new()
-            .text("chat_id", chat_id.to_string())
-            .part(field, part);
-        if !artifact.caption.trim().is_empty() {
-            form = form.text(
-                "caption",
-                artifact.caption.chars().take(1024).collect::<String>(),
-            );
-        }
-        let response = self
-            .client
-            .post(self.url(method))
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|err| IronclawError::new(format!("telegram artifact request failed: {err}")))?
-            .error_for_status()
-            .map_err(|err| IronclawError::new(format!("telegram artifact failed: {err}")))?;
-        let body: TelegramApiResponse<serde_json::Value> = response
-            .json()
-            .await
-            .map_err(|err| IronclawError::new(format!("telegram artifact decode failed: {err}")))?;
-        if !body.ok {
-            return Err(IronclawError::new("telegram artifact returned not ok"));
-        }
-        Ok(())
-    }
-
-    fn url(&self, method: &str) -> String {
-        format!("https://api.telegram.org/bot{}/{}", self.bot_token, method)
-    }
-}
-
-struct TelegramSession {
-    chat_id: i64,
-    user_id: String,
-    session_id: String,
-    msg_id: u64,
-    transport: Option<Box<dyn common::transport::Transport>>,
-    transcript: TelegramTranscript,
-    transcript_path: PathBuf,
-    transport_failures: u32,
-    runtime_banner_sent: bool,
-    guest_sleeping: bool,
-    last_user_message_ms: u64,
-}
-
-impl TelegramSession {
-    fn load(
-        chat_id: i64,
-        users_root: &StdPath,
-        entry_agent: Option<&str>,
-    ) -> Result<Self, IronclawError> {
-        let user_id = entry_agent
-            .map(str::to_string)
-            .unwrap_or_else(|| resolve_owner_user_id(ChannelSource::Telegram, None));
-        let session_id = telegram_agent_session_id(chat_id, &user_id);
-        let transcript_path = telegram_transcript_path(users_root, &session_id);
-        let transcript = load_channel_transcript(&transcript_path)?;
-        Ok(Self {
-            chat_id,
-            user_id,
-            session_id,
-            msg_id: 1,
-            transport: None,
-            transcript,
-            transcript_path,
-            transport_failures: 0,
-            runtime_banner_sent: false,
-            guest_sleeping: false,
-            last_user_message_ms: 0,
-        })
-    }
-
-    fn switch_agent(&mut self, agent_id: &str, users_root: &StdPath) -> Result<(), IronclawError> {
-        self.user_id = agent_id.to_string();
-        self.session_id = telegram_agent_session_id(self.chat_id, agent_id);
-        self.transcript_path = telegram_transcript_path(users_root, &self.session_id);
-        self.transcript = load_channel_transcript(&self.transcript_path)?;
-        self.transport = None;
-        self.transport_failures = 0;
-        self.runtime_banner_sent = false;
-        self.guest_sleeping = false;
-        self.last_user_message_ms = 0;
-        Ok(())
-    }
-
-    fn append_user_message(&mut self, text: &str, timestamp_ms: u64) -> Result<(), IronclawError> {
-        self.transcript.push("user", text, timestamp_ms);
-        save_channel_transcript(&self.transcript_path, &self.transcript)
-    }
-
-    fn append_assistant_message(
-        &mut self,
-        text: &str,
-        timestamp_ms: u64,
-    ) -> Result<(), IronclawError> {
-        self.transcript.push("assistant", text, timestamp_ms);
-        save_channel_transcript(&self.transcript_path, &self.transcript)
-    }
-
-    fn transport_backoff(&self) -> std::time::Duration {
-        let shifted = self.transport_failures.min(6);
-        let delay_ms = 250u64.saturating_mul(1u64 << shifted);
-        std::time::Duration::from_millis(delay_ms)
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ChannelTranscriptMessage {
-    pub role: String,
-    pub text: String,
-    pub timestamp_ms: u64,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct ChannelTranscript {
-    pub messages: Vec<ChannelTranscriptMessage>,
-}
-
-impl ChannelTranscript {
-    pub fn push(&mut self, role: &str, text: &str, timestamp_ms: u64) {
-        self.messages.push(ChannelTranscriptMessage {
-            role: role.to_string(),
-            text: text.to_string(),
-            timestamp_ms,
-        });
-        let max_messages = CHANNEL_TRANSCRIPT_MAX_TURNS.saturating_mul(2);
-        if self.messages.len() > max_messages {
-            let trim = self.messages.len().saturating_sub(max_messages);
-            self.messages.drain(0..trim);
-        }
-    }
-
-    pub fn prompt_history(&self) -> Vec<ConversationMessage> {
-        self.messages
-            .iter()
-            .map(|message| ConversationMessage {
-                role: message.role.clone(),
-                text: message.text.clone(),
-            })
-            .collect()
-    }
-
-    pub fn user_messages(&self) -> Vec<String> {
-        self.messages
-            .iter()
-            .filter(|message| message.role == "user")
-            .map(|message| message.text.clone())
-            .collect()
-    }
-}
-
-type TelegramTranscript = ChannelTranscript;
-
-async fn run_telegram_loop(
-    state: AppState,
-    settings: TelegramSettings,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<(), IronclawError> {
-    if let Err(err) = ensure_channel_allowed(&state, "telegram") {
-        tracing::warn!("telegram disabled by channel allowlist: {err}");
-        return Ok(());
-    }
-    tracing::info!(
-        "telegram loop started owner_chat_id={} offset_file={}",
-        settings.owner_chat_id,
-        settings.offset_file.display()
-    );
-    let client = TelegramClient::new(settings.bot_token.clone());
-    let mut offset = load_telegram_offset(&settings.offset_file)?;
-    let mut sessions = HashMap::<i64, TelegramSession>::new();
-    let mut owner_session = TelegramSession::load(
-        settings.owner_chat_id,
-        &state.host_config.storage.users_root,
-        state.host_config.farm.entry_agent.as_deref(),
-    )?;
-    if state.execution_mode != RuntimeExecutionMode::HostOnly {
-        match ensure_telegram_session_transport(&state, &mut owner_session).await {
-            Ok(()) => tracing::info!("telegram owner Firecracker session is ready"),
-            Err(err) => tracing::warn!(
-                "telegram owner Firecracker session startup failed; will retry on message: {err}"
-            ),
-        }
-    }
-    sessions.insert(settings.owner_chat_id, owner_session);
-
-    loop {
-        if *shutdown.borrow() {
-            break;
-        }
-
-        let updates = tokio::select! {
-            value = client.get_updates(offset, settings.poll_timeout_seconds) => value,
-            changed = shutdown.changed() => {
-                let _ = changed;
-                continue;
-            }
-        };
-
-        match updates {
-            Ok(list) => {
-                for update in list {
-                    offset = min(i64::MAX - 1, update.update_id.saturating_add(1));
-                    save_telegram_offset(&settings.offset_file, offset)?;
-
-                    let Some(message) = update.message else {
-                        continue;
-                    };
-                    let chat_id = message.chat.id;
-                    tracing::debug!(
-                        "channel route source=telegram chat_id={} event=ingress",
-                        chat_id
-                    );
-                    if chat_id != settings.owner_chat_id {
-                        tracing::warn!("telegram message denied from chat {}", chat_id);
-                        continue;
-                    }
-                    if !sessions.contains_key(&chat_id) {
-                        let session = TelegramSession::load(
-                            chat_id,
-                            &state.host_config.storage.users_root,
-                            state.host_config.farm.entry_agent.as_deref(),
-                        )?;
-                        sessions.insert(chat_id, session);
-                    }
-                    let upload = if let Some(document) = message.document.as_ref() {
-                        let prompt = message
-                            .caption
-                            .as_deref()
-                            .filter(|caption| !caption.trim().is_empty())
-                            .unwrap_or("Analyze this file and report the important findings.");
-                        match client.download_document(document, prompt).await {
-                            Ok(upload) => Some(upload),
-                            Err(err) => {
-                                tracing::warn!("telegram document download rejected: {err}");
-                                let _ = client.send_message(chat_id, &err.to_string()).await;
-                                continue;
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let text = message.text.as_deref().or(message.caption.as_deref());
-                    if text.is_none() && upload.is_none() {
-                        continue;
-                    }
-                    let Some(session) = sessions.get_mut(&chat_id) else {
-                        continue;
-                    };
-                    let request_cost = upload.as_ref().map_or(0, |file| file.data.len() as u64);
-                    if let Err(err) =
-                        enforce_rate_limit(&state, &session.user_id, "telegram", request_cost)
-                    {
-                        tracing::warn!(
-                            "rate limit hit user_id={} channel=telegram err={}",
-                            session.user_id,
-                            err
-                        );
-                        let _ = client
-                            .send_message(session.chat_id, "429 too many requests")
-                            .await;
-                        continue;
-                    }
-                    let prompt =
-                        text.unwrap_or("Analyze this file and report the important findings.");
-                    if let Err(err) =
-                        handle_telegram_text(&state, &client, session, prompt, upload.as_ref())
-                            .await
-                    {
-                        tracing::error!("telegram message handling failed: {err}");
-                        let _ = session
-                            .append_assistant_message("request failed", now_ms().unwrap_or(0));
-                        let _ = client.send_message(session.chat_id, "request failed").await;
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::error!("telegram polling failed: {err}");
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            }
-        }
-
-        if let Err(err) = drain_telegram_background_events(&client, &mut sessions).await {
-            tracing::warn!("telegram background event drain failed: {err}");
-        }
-        if let Err(err) = enforce_telegram_idle_timeouts(&state, &mut sessions).await {
-            tracing::warn!("telegram idle timeout check failed: {err}");
-        }
-    }
-
-    Ok(())
-}
-
-async fn drain_telegram_background_events(
-    client: &TelegramClient,
-    sessions: &mut HashMap<i64, TelegramSession>,
-) -> Result<(), IronclawError> {
-    const EVENT_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5);
-    for session in sessions.values_mut() {
-        let Some(transport) = session.transport.as_mut() else {
-            continue;
-        };
-        loop {
-            let received = tokio::time::timeout(EVENT_POLL_TIMEOUT, transport.recv()).await;
-            let envelope = match received {
-                Err(_) => break,
-                Ok(Ok(Some(envelope))) => envelope,
-                Ok(Ok(None)) => break,
-                Ok(Err(err)) => {
-                    return Err(IronclawError::new(format!(
-                        "telegram background transport recv failed: {err}"
-                    )));
-                }
-            };
-            match envelope.payload {
-                Some(message_envelope::Payload::JobTrigger(trigger)) => {
-                    let notification = handle_guest_job_trigger(
-                        transport.as_mut(),
-                        &session.user_id,
-                        &session.session_id,
-                        &mut session.msg_id,
-                        &mut session.guest_sleeping,
-                        trigger,
-                        "telegram",
-                    )
-                    .await?;
-                    if !notification.trim().is_empty() {
-                        send_stream_to_telegram(client, session.chat_id, notification.trim())
-                            .await?;
-                    }
-                }
-                Some(message_envelope::Payload::AgentState(_)) => {}
-                Some(other) => {
-                    tracing::warn!(
-                        "telegram ignored unexpected idle guest payload: {:?}",
-                        other
-                    );
-                }
-                None => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn enforce_telegram_idle_timeouts(
-    state: &AppState,
-    sessions: &mut HashMap<i64, TelegramSession>,
-) -> Result<(), IronclawError> {
-    if state.execution_mode == RuntimeExecutionMode::HostOnly {
-        return Ok(());
-    }
-
-    let timeout_ms = state
-        .host_config
-        .idle_timeout_minutes
-        .saturating_mul(60_000);
-    let now = now_ms()?;
-    for session in sessions.values_mut() {
-        if session.guest_sleeping || session.last_user_message_ms == 0 {
-            continue;
-        }
-        if now.saturating_sub(session.last_user_message_ms) < timeout_ms {
-            continue;
-        }
-        if let Some(transport) = session.transport.as_mut() {
-            tracing::debug!(
-                "channel route source=telegram user_id={} session_id={} action=sleep reason=idle_timeout",
-                session.user_id,
-                session.session_id
-            );
-            send_agent_control(
-                transport.as_mut(),
-                &session.user_id,
-                &session.session_id,
-                session.msg_id,
-                agent_control::Command::Sleep,
-                "idle_timeout",
-            )
-            .await?;
-            session.msg_id = session.msg_id.saturating_add(1);
-            session.guest_sleeping = true;
-        }
-    }
-    Ok(())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum TelegramTeamCommand {
-    Help,
-    Team,
-    Agent(Option<String>),
-    Assign {
-        assignee: String,
-        skill: String,
-        request: String,
-    },
-    Tasks,
-    Invalid(String),
-}
-
-fn parse_telegram_team_command(text: &str) -> Option<TelegramTeamCommand> {
-    let trimmed = text.trim();
-    if !trimmed.starts_with('/') {
-        return None;
-    }
-    let mut parts = trimmed.split_whitespace();
-    let command = parts
-        .next()
-        .unwrap_or_default()
-        .split('@')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    Some(match command.as_str() {
-        "/start" | "/help" => TelegramTeamCommand::Help,
-        "/team" => TelegramTeamCommand::Team,
-        "/agent" => TelegramTeamCommand::Agent(parts.next().map(str::to_string)),
-        "/tasks" => TelegramTeamCommand::Tasks,
-        "/assign" | "/task" => {
-            let assignee = parts.next().unwrap_or_default().to_string();
-            let skill = parts.next().unwrap_or_default().to_string();
-            let request = parts.collect::<Vec<_>>().join(" ");
-            if assignee.is_empty() || skill.is_empty() || request.is_empty() {
-                TelegramTeamCommand::Invalid(
-                    "usage: /assign <agent-id> <skill-id> <request>".to_string(),
-                )
-            } else {
-                TelegramTeamCommand::Assign {
-                    assignee,
-                    skill,
-                    request,
-                }
-            }
-        }
-        _ => TelegramTeamCommand::Invalid(
-            "unknown command; use /help to see the engineering-team commands".to_string(),
-        ),
-    })
-}
-
-async fn execute_telegram_team_command(
-    state: &AppState,
-    session: &mut TelegramSession,
-    command: TelegramTeamCommand,
-) -> Result<String, IronclawError> {
-    match command {
-        TelegramTeamCommand::Help => Ok(format!(
-            "Engineering team commands\n\n\
-             /team — list the five agents and active work\n\
-             /agent <agent-id> — switch who you are talking to\n\
-             /assign <agent-id> <skill-id> <request> — assign A2A work as {}\n\
-             /tasks — show recent work involving the selected agent\n\n\
-             Plain messages go to the selected agent's private VM.",
-            session.user_id
-        )),
-        TelegramTeamCommand::Team => {
-            let tasks = state
-                .farm_tasks
-                .list()
-                .map_err(|err| IronclawError::new(err.to_string()))?;
-            let mut lines = vec!["Engineering team".to_string()];
-            for record in state.farm_registry.agents() {
-                let active = tasks
-                    .iter()
-                    .filter(|task| task.assignee == record.manifest.id && !task.state.terminal())
-                    .count();
-                let selected = if record.manifest.id == session.user_id {
-                    "→"
-                } else {
-                    "•"
-                };
-                lines.push(format!(
-                    "{selected} {} — {} ({active} active)",
-                    record.manifest.id, record.manifest.role
-                ));
-            }
-            if lines.len() == 1 {
-                lines.push("No farm agents are configured.".to_string());
-            }
-            Ok(lines.join("\n"))
-        }
-        TelegramTeamCommand::Agent(None) => Ok(format!(
-            "Selected agent: {}\nUse /team to list available agents.",
-            session.user_id
-        )),
-        TelegramTeamCommand::Agent(Some(agent_id)) => {
-            let Some(record) = state.farm_registry.get(&agent_id) else {
-                return Ok(format!(
-                    "Unknown agent: {agent_id}. Use /team to list agents."
-                ));
-            };
-            let agent_name = record.manifest.name.clone();
-            let agent_role = record.manifest.role.clone();
-            if session.user_id == agent_id {
-                return Ok(format!(
-                    "Already talking to {} — {}.",
-                    agent_name, agent_role
-                ));
-            }
-            if session.transport.take().is_some() {
-                let _ = state.vm_manager.stop_vm(&session.user_id).await;
-            }
-            session.switch_agent(&agent_id, &state.host_config.storage.users_root)?;
-            Ok(format!(
-                "Now talking to {} — {}. This agent has a separate VM, transcript, workspace, and memory.",
-                agent_name, agent_role
-            ))
-        }
-        TelegramTeamCommand::Assign {
-            assignee,
-            skill,
-            request,
-        } => {
-            let task = match create_channel_farm_task(
-                state,
-                &session.user_id,
-                &assignee,
-                &skill,
-                serde_json::json!({"request": request, "source": "telegram"}),
-            ) {
-                Ok(task) => task,
-                Err(err) => return Ok(format!("Task rejected: {err}")),
-            };
-            Ok(format!(
-                "Task submitted\nID: {}\n{} → {} / {}\nUse /tasks to follow it.",
-                task.id, task.requester, task.assignee, task.skill
-            ))
-        }
-        TelegramTeamCommand::Tasks => {
-            let mut tasks = state
-                .farm_tasks
-                .list()
-                .map_err(|err| IronclawError::new(err.to_string()))?
-                .into_iter()
-                .filter(|task| {
-                    task.requester == session.user_id || task.assignee == session.user_id
-                })
-                .collect::<Vec<_>>();
-            tasks.sort_by_key(|task| std::cmp::Reverse(task.updated_at_ms));
-            let mut lines = vec![format!("Recent tasks for {}", session.user_id)];
-            for task in tasks.into_iter().take(10) {
-                lines.push(format!(
-                    "• {} [{}] {} → {} / {}",
-                    task.id,
-                    format!("{:?}", task.state).to_ascii_lowercase(),
-                    task.requester,
-                    task.assignee,
-                    task.skill
-                ));
-            }
-            if lines.len() == 1 {
-                lines.push("No tasks yet.".to_string());
-            }
-            Ok(lines.join("\n"))
-        }
-        TelegramTeamCommand::Invalid(message) => Ok(message),
-    }
-}
-
 fn create_channel_farm_task(
     state: &AppState,
     requester: &str,
@@ -4105,299 +3318,6 @@ fn create_channel_farm_task(
     Ok(task)
 }
 
-async fn handle_telegram_text(
-    state: &AppState,
-    client: &TelegramClient,
-    session: &mut TelegramSession,
-    text: &str,
-    upload: Option<&UploadedFile>,
-) -> Result<(), IronclawError> {
-    if let Some(command) = parse_telegram_team_command(text) {
-        let output = execute_telegram_team_command(state, session, command).await?;
-        send_stream_to_telegram(client, session.chat_id, &output).await?;
-        session.append_assistant_message(&output, now_ms().unwrap_or(0))?;
-        return Ok(());
-    }
-    if !session.runtime_banner_sent {
-        let banner = telegram_runtime_banner(state.local_guest);
-        send_stream_to_telegram(client, session.chat_id, banner).await?;
-        session.append_assistant_message(banner, now_ms().unwrap_or(0))?;
-        session.runtime_banner_sent = true;
-    }
-
-    let history = session.transcript.prompt_history();
-    let now = now_ms().unwrap_or(0);
-    session.last_user_message_ms = now;
-    session.append_user_message(text, now)?;
-    if let Err(err) = summarize_telegram_session_memory(state, session) {
-        tracing::warn!("memory summarize failed: {err}");
-    }
-
-    if let Some(command) = parse_memory_command(text) {
-        let output = execute_memory_command(state, &session.user_id, &session.session_id, command)?;
-        send_stream_to_telegram(client, session.chat_id, &output).await?;
-        session.append_assistant_message(&output, now_ms().unwrap_or(0))?;
-        return Ok(());
-    }
-
-    let mut attempt = 0usize;
-    let mut last_error = IronclawError::new("telegram request failed");
-    while attempt < TELEGRAM_RETRY_MAX_ATTEMPTS {
-        match handle_telegram_text_once(state, client, session, text, upload, &history).await {
-            Ok(assistant_text) => {
-                session.append_assistant_message(&assistant_text, now_ms().unwrap_or(0))?;
-                session.transport_failures = 0;
-                return Ok(());
-            }
-            Err(err) => {
-                if !is_transport_failure(&err) || attempt + 1 >= TELEGRAM_RETRY_MAX_ATTEMPTS {
-                    return Err(err);
-                }
-                last_error = err;
-                session.transport_failures = session.transport_failures.saturating_add(1);
-                session.transport = None;
-                session.guest_sleeping = false;
-                let _ = state.vm_manager.stop_vm(&session.user_id).await;
-                let delay = session.transport_backoff();
-                tracing::warn!(
-                    "telegram transport restart user_id={} backoff_ms={}",
-                    session.user_id,
-                    delay.as_millis()
-                );
-                tokio::time::sleep(delay).await;
-            }
-        }
-        attempt = attempt.saturating_add(1);
-    }
-
-    Err(last_error)
-}
-
-#[async_trait::async_trait]
-trait ChannelSink: Sync {
-    async fn send_text(&self, text: &str) -> Result<(), IronclawError>;
-    async fn send_artifact(
-        &self,
-        artifact: &common::proto::ironclaw::Artifact,
-    ) -> Result<(), IronclawError> {
-        self.send_text(&format!(
-            "generated artifact {} (attachments are not supported on this channel yet)",
-            artifact.filename
-        ))
-        .await
-    }
-}
-
-struct TelegramChannelSink<'a> {
-    client: &'a TelegramClient,
-    chat_id: i64,
-}
-
-#[async_trait::async_trait]
-impl ChannelSink for TelegramChannelSink<'_> {
-    async fn send_text(&self, text: &str) -> Result<(), IronclawError> {
-        send_stream_to_telegram(self.client, self.chat_id, text).await
-    }
-
-    async fn send_artifact(
-        &self,
-        artifact: &common::proto::ironclaw::Artifact,
-    ) -> Result<(), IronclawError> {
-        self.client.send_artifact(self.chat_id, artifact).await
-    }
-}
-
-struct WhatsAppChannelSink<'a> {
-    client: &'a whatsapp_rust::Client,
-    sender_jid: &'a str,
-}
-
-#[async_trait::async_trait]
-impl ChannelSink for WhatsAppChannelSink<'_> {
-    async fn send_text(&self, text: &str) -> Result<(), IronclawError> {
-        whatsapp::send_whatsapp_message(self.client, self.sender_jid, text).await
-    }
-}
-
-async fn run_channel_guest_turn(
-    state: &AppState,
-    source: &str,
-    user_id: &str,
-    session_id: &str,
-    msg_id: &mut u64,
-    guest_sleeping: &mut bool,
-    transport: &mut dyn common::transport::Transport,
-    payload: message_envelope::Payload,
-    history: &[ConversationMessage],
-    sink: &dyn ChannelSink,
-) -> Result<String, IronclawError> {
-    if *guest_sleeping {
-        tracing::debug!(
-            "channel route source={} user_id={} session_id={} action=wake reason=user_message",
-            source,
-            user_id,
-            session_id
-        );
-        send_agent_control(
-            transport,
-            user_id,
-            session_id,
-            *msg_id,
-            agent_control::Command::Wake,
-            "user_message",
-        )
-        .await?;
-        *msg_id = msg_id.saturating_add(1);
-        *guest_sleeping = false;
-    }
-
-    transport
-        .send(MessageEnvelope {
-            user_id: user_id.to_string(),
-            session_id: session_id.to_string(),
-            msg_id: *msg_id,
-            timestamp_ms: now_ms().unwrap_or(0),
-            cap_token: String::new(),
-            payload: Some(payload),
-        })
-        .await
-        .map_err(|err| IronclawError::new(format!("send to guest failed: {err}")))?;
-    *msg_id = msg_id.saturating_add(1);
-
-    let allowed_tools = allowed_tools_for_agent(state, user_id);
-    let mut output = String::new();
-    loop {
-        let envelope = transport
-            .recv()
-            .await
-            .map_err(|err| IronclawError::new(format!("transport recv failed: {err}")))?
-            .ok_or_else(|| IronclawError::new("guest transport closed"))?;
-        match envelope.payload.clone() {
-            Some(message_envelope::Payload::JobTrigger(trigger)) => {
-                let notification = handle_guest_job_trigger(
-                    transport,
-                    user_id,
-                    session_id,
-                    msg_id,
-                    guest_sleeping,
-                    trigger,
-                    source,
-                )
-                .await
-                .map_err(|err| IronclawError::new(format!("job trigger handling failed: {err}")))?;
-                if !notification.trim().is_empty() {
-                    sink.send_text(notification.trim()).await?;
-                }
-            }
-            Some(message_envelope::Payload::AgentState(_)) => {}
-            Some(message_envelope::Payload::ToolCallRequest(request)) => {
-                execute_and_respond_host_tool(
-                    transport,
-                    state,
-                    user_id,
-                    session_id,
-                    &envelope,
-                    &request,
-                    &allowed_tools,
-                    Some(history),
-                    None,
-                )
-                .await?;
-            }
-            Some(message_envelope::Payload::Artifact(artifact)) => {
-                sink.send_artifact(&artifact).await?;
-                output = if artifact.caption.trim().is_empty() {
-                    format!("sent artifact {}", artifact.filename)
-                } else {
-                    artifact.caption
-                };
-                break;
-            }
-            Some(message_envelope::Payload::StreamDelta(delta)) => {
-                if !delta.delta.is_empty() {
-                    sink.send_text(&delta.delta).await?;
-                    output.push_str(&delta.delta);
-                }
-                if delta.done {
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    if output.is_empty() {
-        sink.send_text("done").await?;
-        output.push_str("done");
-    }
-    Ok(output)
-}
-
-async fn handle_telegram_text_once(
-    state: &AppState,
-    client: &TelegramClient,
-    session: &mut TelegramSession,
-    text: &str,
-    upload: Option<&UploadedFile>,
-    history: &[ConversationMessage],
-) -> Result<String, IronclawError> {
-    if let Some(message) =
-        telegram_firecracker_requirement_error(state.execution_mode, state.local_guest)
-    {
-        send_stream_to_telegram(client, session.chat_id, message).await?;
-        return Ok(message.to_string());
-    }
-
-    let host_allowed_tools = allowed_tools_for_agent(state, &session.user_id);
-    if state.execution_mode == RuntimeExecutionMode::HostOnly {
-        if upload.is_some() {
-            return Err(IronclawError::new(
-                "file analysis requires a Firecracker guest",
-            ));
-        }
-        let output = run_host_turn(
-            state,
-            &session.user_id,
-            &host_allowed_tools,
-            text,
-            Some(history),
-        )
-        .await?;
-        send_stream_to_telegram(client, session.chat_id, &output).await?;
-        return Ok(output);
-    }
-
-    ensure_telegram_session_transport(state, session).await?;
-    let payload = upload.map_or_else(
-        || {
-            message_envelope::Payload::UserMessage(common::proto::ironclaw::UserMessage {
-                text: text.to_string(),
-            })
-        },
-        |file| message_envelope::Payload::UploadedFile(file.clone()),
-    );
-    let sink = TelegramChannelSink {
-        client,
-        chat_id: session.chat_id,
-    };
-    let transport = session
-        .transport
-        .as_mut()
-        .ok_or_else(|| IronclawError::new("missing telegram session transport"))?;
-    run_channel_guest_turn(
-        state,
-        "telegram",
-        &session.user_id,
-        &session.session_id,
-        &mut session.msg_id,
-        &mut session.guest_sleeping,
-        transport.as_mut(),
-        payload,
-        history,
-        &sink,
-    )
-    .await
-}
-
 async fn send_guest_auth_challenge(
     transport: &mut Box<dyn common::transport::Transport>,
     user_id: &str,
@@ -4440,33 +3360,19 @@ async fn send_guest_auth_challenge(
     }
 }
 
-async fn ensure_telegram_session_transport(
-    state: &AppState,
-    session: &mut TelegramSession,
-) -> Result<(), IronclawError> {
-    if session.transport.is_some() {
-        return Ok(());
-    }
-    session.transport = Some(
-        create_channel_session_transport(state, "telegram", &session.user_id, &session.session_id)
-            .await?,
-    );
-    session.guest_sleeping = false;
-    Ok(())
-}
-
 async fn create_channel_session_transport(
     state: &AppState,
     source: &str,
     user_id: &str,
     session_id: &str,
+    runtime_id: &str,
 ) -> Result<Box<dyn common::transport::Transport>, IronclawError> {
-    if let Some(message) =
-        telegram_firecracker_requirement_error(state.execution_mode, state.local_guest)
-    {
-        return Err(IronclawError::new(message));
+    if state.local_guest && state.execution_mode != RuntimeExecutionMode::HostOnly {
+        return Err(IronclawError::new(
+            "Firecracker required for guest tool execution",
+        ));
     }
-    let (vm_instance, guest_transport) = start_vm_pair(state, user_id).await?;
+    let (vm_instance, guest_transport) = start_vm_pair(state, user_id, runtime_id).await?;
     tracing::debug!(
         "channel route source={} user_id={} session_id={} event=transport_create",
         source,
@@ -4482,17 +3388,20 @@ async fn create_channel_session_transport(
     let mut transport = vm_instance.transport;
     if state.local_guest {
         if let Some(guest_transport) = guest_transport {
-            let guest_user_id = user_id.to_string();
+            let guest_runtime_id = runtime_id.to_string();
             let users_root = state.host_config.storage.users_root.clone();
             let guest_config_path = (*state.guest_config_path).clone();
             tokio::spawn(async move {
-                let brain_root = users_root.join(&guest_user_id).join("guest");
+                let brain_root = users_root.join(&guest_runtime_id).join("guest");
                 if let Err(err) = std::fs::create_dir_all(&brain_root) {
                     tracing::warn!("create brain root failed: {err}");
                 }
-                std::env::set_var("IRONCLAW_BRAIN_ROOT", &brain_root);
-                if let Err(err) =
-                    irowclaw::runtime::run_with_transport(guest_transport, guest_config_path).await
+                if let Err(err) = irowclaw::runtime::run_with_transport_in_brain_root(
+                    guest_transport,
+                    guest_config_path,
+                    brain_root,
+                )
+                .await
                 {
                     tracing::error!("guest runtime failed: {err}");
                 }
@@ -4500,7 +3409,7 @@ async fn create_channel_session_transport(
         }
     }
     let allowed_tools = allowed_tools_for_agent(state, user_id);
-    send_guest_auth_challenge(
+    if let Err(err) = send_guest_auth_challenge(
         &mut transport,
         user_id,
         session_id,
@@ -4509,7 +3418,11 @@ async fn create_channel_session_transport(
         state.execution_mode,
         agent_manifest_toml_for(state, user_id),
     )
-    .await?;
+    .await
+    {
+        let _ = state.vm_manager.stop_vm(runtime_id).await;
+        return Err(err);
+    }
     Ok(Box::new(AuthenticatedTransport::new(transport, cap_token)))
 }
 
@@ -4519,6 +3432,11 @@ fn is_transport_failure(err: &IronclawError) -> bool {
         || msg.contains("transport recv failed")
         || msg.contains("guest transport closed")
         || msg.contains("tool response send failed")
+        || msg.contains("job status send failed")
+        || msg.contains("agent control send failed")
+        || msg.contains("scheduled job send failed")
+        || msg.contains("scheduled job recv failed")
+        || msg.contains("scheduled job channel closed")
         || msg.contains("auth challenge send failed")
         || msg.contains("auth ack recv failed")
         || msg.contains("auth ack timed out")
@@ -4648,714 +3566,25 @@ fn bash_allowed(local_guest: bool, guest_allow_bash: bool) -> bool {
     !local_guest && guest_allow_bash
 }
 
-fn telegram_runtime_banner(local_guest: bool) -> &'static str {
-    if local_guest {
-        "tools disabled: firecracker not enabled"
-    } else {
-        "running in firecracker vm"
-    }
-}
-
-fn telegram_firecracker_requirement_error(
-    execution_mode: RuntimeExecutionMode,
-    local_guest: bool,
-) -> Option<&'static str> {
-    if local_guest && execution_mode != RuntimeExecutionMode::HostOnly {
-        Some("Firecracker required for Telegram tool execution")
-    } else {
-        None
-    }
-}
-
-async fn send_stream_to_telegram(
-    client: &TelegramClient,
-    chat_id: i64,
-    text: &str,
-) -> Result<(), IronclawError> {
-    let normalized = if text.trim().is_empty() { " " } else { text };
-    for chunk in split_telegram_chunks(normalized, TELEGRAM_CHUNK_MAX_CHARS) {
-        let html = render_telegram_html(&chunk);
-        client.send_message(chat_id, &html).await?;
-    }
-    Ok(())
-}
-
-fn split_telegram_chunks(text: &str, max_chars: usize) -> Vec<String> {
-    if text.is_empty() {
-        return vec![String::new()];
-    }
-    let mut out = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
-    let mut index = 0usize;
-    while index < chars.len() {
-        let hard_end = min(chars.len(), index.saturating_add(max_chars));
-        let end = if hard_end == chars.len() {
-            hard_end
-        } else {
-            chars[index..hard_end]
-                .iter()
-                .rposition(|character| *character == '\n')
-                .map(|relative| index + relative + 1)
-                .filter(|boundary| *boundary > index)
-                .unwrap_or(hard_end)
-        };
-        out.push(chars[index..end].iter().collect::<String>());
-        index = end;
-    }
-    out
-}
-
-fn render_telegram_html(markdown: &str) -> String {
-    let mut output = String::new();
-    let mut in_code_block = false;
-    let lines = markdown.lines().collect::<Vec<_>>();
-    let mut line_index = 0usize;
-
-    while line_index < lines.len() {
-        let line = lines[line_index];
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            if in_code_block {
-                output.push_str("</code></pre>\n");
-            } else {
-                output.push_str("<pre><code>");
-            }
-            in_code_block = !in_code_block;
-            line_index += 1;
-            continue;
-        }
-
-        if in_code_block {
-            output.push_str(&escape_telegram_html(line));
-            output.push('\n');
-            line_index += 1;
-            continue;
-        }
-
-        if trimmed.is_empty() {
-            output.push('\n');
-            line_index += 1;
-            continue;
-        }
-
-        if line_index + 1 < lines.len()
-            && telegram_table_cells(line).is_some()
-            && telegram_table_separator(lines[line_index + 1])
-        {
-            let mut table_rows = vec![telegram_table_cells(line).unwrap_or_default()];
-            line_index += 2;
-            while line_index < lines.len() {
-                let Some(row) = telegram_table_cells(lines[line_index]) else {
-                    break;
-                };
-                table_rows.push(row);
-                line_index += 1;
-            }
-            output.push_str(&render_telegram_table(&table_rows));
-            output.push('\n');
-            continue;
-        }
-
-        if trimmed.chars().count() >= 3
-            && trimmed
-                .chars()
-                .all(|character| matches!(character, '-' | '_'))
-        {
-            output.push_str("────────\n");
-            line_index += 1;
-            continue;
-        }
-
-        if let Some(heading) = trimmed
-            .strip_prefix("### ")
-            .or_else(|| trimmed.strip_prefix("## "))
-            .or_else(|| trimmed.strip_prefix("# "))
-        {
-            output.push_str("<b>");
-            output.push_str(&render_telegram_inline(heading));
-            output.push_str("</b>\n");
-            line_index += 1;
-            continue;
-        }
-
-        if let Some(item) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            output.push_str("• ");
-            output.push_str(&render_telegram_inline(item));
-            output.push('\n');
-            line_index += 1;
-            continue;
-        }
-
-        if let Some((number, item)) = telegram_ordered_list_item(trimmed) {
-            output.push_str(number);
-            output.push_str(". ");
-            output.push_str(&render_telegram_inline(item));
-            output.push('\n');
-            line_index += 1;
-            continue;
-        }
-
-        if let Some(quote) = trimmed.strip_prefix("> ") {
-            output.push_str("<blockquote>");
-            output.push_str(&render_telegram_inline(quote));
-            output.push_str("</blockquote>\n");
-            line_index += 1;
-            continue;
-        }
-
-        output.push_str(&render_telegram_inline(line));
-        output.push('\n');
-        line_index += 1;
-    }
-
-    if in_code_block {
-        output.push_str("</code></pre>\n");
-    }
-    let output = output.trim_end();
-    if output.is_empty() {
-        " ".to_string()
-    } else {
-        output.to_string()
-    }
-}
-
-fn telegram_table_cells(line: &str) -> Option<Vec<String>> {
-    let trimmed = line.trim();
-    if !trimmed.starts_with('|') || !trimmed.ends_with('|') {
-        return None;
-    }
-    let cells = trimmed
-        .trim_matches('|')
-        .split('|')
-        .map(|cell| telegram_table_cell_text(cell.trim()))
-        .collect::<Vec<_>>();
-    (cells.len() >= 2).then_some(cells)
-}
-
-fn telegram_table_separator(line: &str) -> bool {
-    let Some(cells) = telegram_table_cells(line) else {
-        return false;
-    };
-    cells.iter().all(|cell| {
-        !cell.is_empty()
-            && cell
-                .chars()
-                .all(|character| matches!(character, '-' | ':' | ' '))
-            && cell.contains('-')
-    })
-}
-
-fn telegram_table_cell_text(cell: &str) -> String {
-    cell.replace("**", "").replace('`', "")
-}
-
-fn render_telegram_table(rows: &[Vec<String>]) -> String {
-    const MAX_CELL_CHARS: usize = 32;
-    let column_count = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let mut widths = vec![0usize; column_count];
-    let normalized = rows
-        .iter()
-        .map(|row| {
-            (0..column_count)
-                .map(|column| {
-                    let cell = row.get(column).map(String::as_str).unwrap_or_default();
-                    let truncated = truncate_telegram_table_cell(cell, MAX_CELL_CHARS);
-                    widths[column] = widths[column].max(truncated.chars().count());
-                    truncated
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-
-    let mut table = String::from("<pre>");
-    for (row_index, row) in normalized.iter().enumerate() {
-        for (column, cell) in row.iter().enumerate() {
-            if column > 0 {
-                table.push_str(" | ");
-            }
-            table.push_str(&escape_telegram_html(cell));
-            let padding = widths[column].saturating_sub(cell.chars().count());
-            table.extend(std::iter::repeat_n(' ', padding));
-        }
-        table.push('\n');
-        if row_index == 0 {
-            for (column, width) in widths.iter().enumerate() {
-                if column > 0 {
-                    table.push_str("-+-");
-                }
-                table.extend(std::iter::repeat_n('-', *width));
-            }
-            table.push('\n');
-        }
-    }
-    table.push_str("</pre>");
-    table
-}
-
-fn truncate_telegram_table_cell(cell: &str, max_chars: usize) -> String {
-    let count = cell.chars().count();
-    if count <= max_chars {
-        return cell.to_string();
-    }
-    cell.chars()
-        .take(max_chars.saturating_sub(1))
-        .chain(std::iter::once('…'))
-        .collect()
-}
-
-fn telegram_ordered_list_item(line: &str) -> Option<(&str, &str)> {
-    let (number, item) = line.split_once(". ")?;
-    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    Some((number, item))
-}
-
-fn render_telegram_inline(input: &str) -> String {
-    let mut output = String::new();
-    let mut remaining = input;
-
-    while !remaining.is_empty() {
-        if let Some(rest) = remaining.strip_prefix("**") {
-            if let Some(end) = rest.find("**") {
-                output.push_str("<b>");
-                output.push_str(&render_telegram_inline(&rest[..end]));
-                output.push_str("</b>");
-                remaining = &rest[end + 2..];
-                continue;
-            }
-        }
-        if let Some(rest) = remaining.strip_prefix("~~") {
-            if let Some(end) = rest.find("~~") {
-                output.push_str("<s>");
-                output.push_str(&render_telegram_inline(&rest[..end]));
-                output.push_str("</s>");
-                remaining = &rest[end + 2..];
-                continue;
-            }
-        }
-        if let Some(rest) = remaining.strip_prefix('`') {
-            if let Some(end) = rest.find('`') {
-                output.push_str("<code>");
-                output.push_str(&escape_telegram_html(&rest[..end]));
-                output.push_str("</code>");
-                remaining = &rest[end + 1..];
-                continue;
-            }
-        }
-        if let Some(label) = remaining.strip_prefix('[') {
-            if let Some(label_end) = label.find("](") {
-                let url_start = label_end + 2;
-                if let Some(url_end) = label[url_start..].find(')') {
-                    let url = &label[url_start..url_start + url_end];
-                    if url.starts_with("https://") || url.starts_with("http://") {
-                        output.push_str("<a href=\"");
-                        output.push_str(&escape_telegram_html(url));
-                        output.push_str("\">");
-                        output.push_str(&render_telegram_inline(&label[..label_end]));
-                        output.push_str("</a>");
-                        remaining = &label[url_start + url_end + 1..];
-                        continue;
-                    }
-                }
-            }
-        }
-
-        let character = remaining
-            .chars()
-            .next()
-            .expect("remaining is known to be non-empty");
-        match character {
-            '&' => output.push_str("&amp;"),
-            '<' => output.push_str("&lt;"),
-            '>' => output.push_str("&gt;"),
-            '"' => output.push_str("&quot;"),
-            _ => output.push(character),
-        }
-        remaining = &remaining[character.len_utf8()..];
-    }
-    output
-}
-
-fn escape_telegram_html(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-fn telegram_transcript_path(users_root: &StdPath, session_id: &str) -> PathBuf {
-    users_root.join(session_id).join("telegram.transcript.json")
-}
-
-fn telegram_agent_session_id(chat_id: i64, agent_id: &str) -> String {
-    format!("telegram-{chat_id}-{agent_id}")
-}
-
-pub(crate) fn load_channel_transcript(path: &StdPath) -> Result<ChannelTranscript, IronclawError> {
-    if !path.exists() {
-        return Ok(ChannelTranscript::default());
-    }
-    let raw = std::fs::read_to_string(path)
-        .map_err(|err| IronclawError::new(format!("channel transcript read failed: {err}")))?;
-    let transcript: ChannelTranscript = serde_json::from_str(&raw)
-        .map_err(|err| IronclawError::new(format!("channel transcript decode failed: {err}")))?;
-    Ok(transcript)
-}
-
-pub(crate) fn save_channel_transcript(
-    path: &StdPath,
-    transcript: &ChannelTranscript,
-) -> Result<(), IronclawError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| IronclawError::new(format!("channel transcript dir failed: {err}")))?;
-    }
-    let data = serde_json::to_string_pretty(transcript)
-        .map_err(|err| IronclawError::new(format!("channel transcript encode failed: {err}")))?;
-    std::fs::write(path, format!("{data}\n"))
-        .map_err(|err| IronclawError::new(format!("channel transcript write failed: {err}")))
-}
-
-fn load_telegram_offset(path: &StdPath) -> Result<i64, IronclawError> {
-    if !path.exists() {
-        return Ok(0);
-    }
-    let value = std::fs::read_to_string(path)
-        .map_err(|err| IronclawError::new(format!("telegram offset read failed: {err}")))?;
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Ok(0);
-    }
-    trimmed
-        .parse::<i64>()
-        .map_err(|err| IronclawError::new(format!("telegram offset parse failed: {err}")))
-}
-
-fn save_telegram_offset(path: &StdPath, offset: i64) -> Result<(), IronclawError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            IronclawError::new(format!("telegram offset dir create failed: {err}"))
-        })?;
-    }
-    std::fs::write(path, format!("{offset}\n"))
-        .map_err(|err| IronclawError::new(format!("telegram offset write failed: {err}")))
-}
-
-// ---------------------------------------------------------------------------
-// WhatsApp integration (whatsapp-rust crate, event-driven)
-// ---------------------------------------------------------------------------
-
-async fn run_whatsapp_loop(
-    state: AppState,
-    config: common::config::HostWhatsAppConfig,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<(), IronclawError> {
-    if let Err(err) = ensure_channel_allowed(&state, "whatsapp") {
-        tracing::warn!("whatsapp disabled by channel allowlist: {err}");
-        return Ok(());
-    }
-    tracing::info!(
-        "whatsapp: starting bot (session_dir={}, qr_timeout_ms={})",
-        config.session_dir,
-        config.qr_timeout_ms
-    );
-
-    let (client, mut rx) = whatsapp::start_whatsapp_bot(&config).await?;
-
-    tracing::info!("whatsapp: bot started, waiting for messages");
-
-    let mut sessions = HashMap::<String, whatsapp::WhatsAppSession>::new();
-
-    loop {
-        tokio::select! {
-            maybe_msg = rx.recv() => {
-                let Some(incoming) = maybe_msg else {
-                    tracing::warn!("whatsapp message channel closed");
-                    break;
-                };
-
-                // Sender filtering (self chat / allowlist) happens in
-                // whatsapp::admit_message before messages reach this loop.
-                if !sessions.contains_key(&incoming.sender_jid) {
-                    let users_root = StdPath::new(&state.host_config.storage.users_root);
-                    match whatsapp::WhatsAppSession::load(
-                        &incoming.sender_jid,
-                        users_root,
-                    ) {
-                        Ok(mut session) => {
-                            session.user_id = resolve_owner_user_id(
-                                ChannelSource::WhatsApp,
-                                Some(&incoming.sender_jid),
-                            );
-                            sessions.insert(incoming.sender_jid.clone(), session);
-                        }
-                        Err(err) => {
-                            tracing::error!("whatsapp session load failed: {err}");
-                            continue;
-                        }
-                    }
-                }
-                let Some(session) = sessions.get_mut(&incoming.sender_jid) else {
-                    continue;
-                };
-                if let Err(err) = enforce_rate_limit(&state, &session.user_id, "whatsapp", 0) {
-                    tracing::warn!(
-                        "rate limit hit user_id={} channel=whatsapp err={}",
-                        session.user_id,
-                        err
-                    );
-                    let _ = whatsapp::send_whatsapp_message(
-                        &client,
-                        &session.sender_jid,
-                        "429 too many requests",
-                    ).await;
-                    continue;
-                }
-                tracing::debug!(
-                    "channel route source=whatsapp sender={} user_id={} session_id={} event=ingress",
-                    incoming.sender_jid,
-                    session.user_id,
-                    session.session_id
-                );
-
-                if let Err(err) = handle_whatsapp_text(
-                    &state,
-                    &client,
-                    session,
-                    &incoming.text,
-                ).await {
-                    tracing::error!("whatsapp message handling failed: {err}");
-                    let _ = session.append_assistant_message(
-                        "request failed",
-                        now_ms().unwrap_or(0),
-                    );
-                    let _ = whatsapp::send_whatsapp_message(
-                        &client,
-                        &session.sender_jid,
-                        "request failed",
-                    ).await;
-                }
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_secs(IDLE_CHECK_SECONDS)) => {
-                if let Err(err) = enforce_whatsapp_idle_timeouts(&state, &mut sessions).await {
-                    tracing::warn!("whatsapp idle timeout check failed: {err}");
-                }
-            }
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    tracing::info!("whatsapp: shutdown signal received");
-                    break;
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-async fn enforce_whatsapp_idle_timeouts(
-    state: &AppState,
-    sessions: &mut HashMap<String, whatsapp::WhatsAppSession>,
-) -> Result<(), IronclawError> {
-    if state.execution_mode == RuntimeExecutionMode::HostOnly {
-        return Ok(());
-    }
-    let timeout_ms = state
-        .host_config
-        .idle_timeout_minutes
-        .saturating_mul(60_000);
-    let now = now_ms()?;
-    for session in sessions.values_mut() {
-        if session.guest_sleeping || session.last_user_message_ms == 0 {
-            continue;
-        }
-        if now.saturating_sub(session.last_user_message_ms) < timeout_ms {
-            continue;
-        }
-        if let Some(transport) = session.transport.as_mut() {
-            tracing::debug!(
-                "channel route source=whatsapp user_id={} session_id={} action=sleep reason=idle_timeout",
-                session.user_id,
-                session.session_id
-            );
-            send_agent_control(
-                transport.as_mut(),
-                &session.user_id,
-                &session.session_id,
-                session.msg_id,
-                agent_control::Command::Sleep,
-                "idle_timeout",
-            )
-            .await?;
-            session.msg_id = session.msg_id.saturating_add(1);
-            session.guest_sleeping = true;
-        }
-    }
-    Ok(())
-}
-
-async fn handle_whatsapp_text(
-    state: &AppState,
-    client: &whatsapp_rust::Client,
-    session: &mut whatsapp::WhatsAppSession,
-    text: &str,
-) -> Result<(), IronclawError> {
-    let history = session.transcript.prompt_history();
-    let now = now_ms()?;
-    session.last_user_message_ms = now;
-    session.append_user_message(text, now)?;
-
-    if let Err(err) = summarize_whatsapp_session_memory(state, session) {
-        tracing::warn!("whatsapp memory summarize failed: {err}");
-    }
-
-    // Handle memory commands (remember, pins, forget).
-    if let Some(command) = parse_memory_command(text) {
-        let output = execute_memory_command(state, &session.user_id, &session.session_id, command)?;
-        whatsapp::send_whatsapp_message(client, &session.sender_jid, &output).await?;
-        session.append_assistant_message(&output, now_ms()?)?;
-        return Ok(());
-    }
-
-    let mut attempt = 0usize;
-    let mut last_error = IronclawError::new("whatsapp request failed");
-    while attempt < TELEGRAM_RETRY_MAX_ATTEMPTS {
-        match handle_whatsapp_text_once(state, client, session, text, &history).await {
-            Ok(output) => {
-                session.append_assistant_message(&output, now_ms()?)?;
-                session.transport_failures = 0;
-                return Ok(());
-            }
-            Err(err) => {
-                if !is_transport_failure(&err) || attempt + 1 >= TELEGRAM_RETRY_MAX_ATTEMPTS {
-                    return Err(err);
-                }
-                last_error = err;
-                session.transport_failures = session.transport_failures.saturating_add(1);
-                session.transport = None;
-                session.guest_sleeping = false;
-                let _ = state.vm_manager.stop_vm(&session.user_id).await;
-                let delay = session.transport_backoff();
-                tracing::warn!(
-                    "whatsapp transport restart user_id={} backoff_ms={}",
-                    session.user_id,
-                    delay.as_millis()
-                );
-                tokio::time::sleep(delay).await;
-            }
-        }
-        attempt = attempt.saturating_add(1);
-    }
-
-    Err(last_error)
-}
-
-async fn handle_whatsapp_text_once(
-    state: &AppState,
-    client: &whatsapp_rust::Client,
-    session: &mut whatsapp::WhatsAppSession,
-    text: &str,
-    history: &[ConversationMessage],
-) -> Result<String, IronclawError> {
-    if let Some(message) =
-        telegram_firecracker_requirement_error(state.execution_mode, state.local_guest)
-    {
-        whatsapp::send_whatsapp_message(client, &session.sender_jid, message).await?;
-        return Ok(message.to_string());
-    }
-
-    let host_allowed_tools = allowed_tools_for_agent(state, &session.user_id);
-    if state.execution_mode == RuntimeExecutionMode::HostOnly {
-        let output = run_host_turn(
-            state,
-            &session.user_id,
-            &host_allowed_tools,
-            text,
-            Some(history),
-        )
-        .await?;
-        whatsapp::send_whatsapp_message(client, &session.sender_jid, &output).await?;
-        return Ok(output);
-    }
-
-    ensure_whatsapp_session_transport(state, session).await?;
-    let payload = message_envelope::Payload::UserMessage(common::proto::ironclaw::UserMessage {
-        text: text.to_string(),
-    });
-    let sink = WhatsAppChannelSink {
-        client,
-        sender_jid: &session.sender_jid,
-    };
-    let transport = session
-        .transport
-        .as_mut()
-        .ok_or_else(|| IronclawError::new("missing whatsapp session transport"))?;
-    run_channel_guest_turn(
-        state,
-        "whatsapp",
-        &session.user_id,
-        &session.session_id,
-        &mut session.msg_id,
-        &mut session.guest_sleeping,
-        transport.as_mut(),
-        payload,
-        history,
-        &sink,
-    )
-    .await
-}
-
-async fn ensure_whatsapp_session_transport(
-    state: &AppState,
-    session: &mut whatsapp::WhatsAppSession,
-) -> Result<(), IronclawError> {
-    if session.transport.is_some() {
-        return Ok(());
-    }
-    session.transport = Some(
-        create_channel_session_transport(state, "whatsapp", &session.user_id, &session.session_id)
-            .await?,
-    );
-    session.guest_sleeping = false;
-    Ok(())
-}
-
-fn summarize_whatsapp_session_memory(
-    state: &AppState,
-    session: &whatsapp::WhatsAppSession,
-) -> Result<(), IronclawError> {
-    let conn = open_memory_db(state, &session.user_id)?;
-    let user_messages = session.transcript.user_messages();
-    let _ = maybe_summarize_session(
-        &conn,
-        &session.user_id,
-        &session.session_id,
-        &user_messages,
-        now_ms()?,
-    )
-    .map_err(|err| IronclawError::new(format!("memory summarize failed: {err}")))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         agent_organization_context, allowed_tools_for_runtime, brain_ext4_path,
         decode_host_plan_request, decode_websocket_upload, deterministic_a2a_plan,
         deterministic_await_a2a_plan, finalize_requested_host_tool_response,
-        handle_guest_job_trigger, load_channel_transcript, load_telegram_offset,
-        parse_telegram_team_command, render_telegram_html, resolve_owner_user_id,
-        save_channel_transcript, save_telegram_offset, should_enter_idle_sleep,
-        split_telegram_chunks, telegram_agent_session_id, telegram_firecracker_requirement_error,
-        telegram_transcript_path, tool_specs, validate_inbound_upload, ws_text_to_guest_payload,
-        ChannelSource, ChannelTranscriptMessage, RuntimeExecutionMode, TelegramApiResponse,
-        TelegramSendMessageRequest, TelegramTeamCommand, TelegramTranscript, TelegramUpdate,
-        ToolLoopObservation, ToolPlan, CHANNEL_TRANSCRIPT_MAX_TURNS, MAX_INBOUND_FILE_BYTES,
+        handle_guest_job_trigger, join_optional_task, resolve_owner_user_id,
+        should_enter_idle_sleep, tool_specs, validate_inbound_upload, ws_text_to_guest_payload,
+        ChannelSource, IronclawError, RuntimeExecutionMode, ToolLoopObservation, ToolPlan,
+        MAX_INBOUND_FILE_BYTES,
+    };
+    use crate::channel::session::{
+        load_channel_transcript, save_channel_transcript, split_channel_chunks, ChannelTranscript,
+        ChannelTranscriptMessage, CHANNEL_TRANSCRIPT_MAX_TURNS,
+    };
+    use crate::channel::telegram::{
+        load_telegram_offset, parse_telegram_team_command, render_telegram_html,
+        save_telegram_offset, telegram_agent_session_id, telegram_transcript_path,
+        TelegramApiResponse, TelegramSendMessageRequest, TelegramTeamCommand, TelegramUpdate,
     };
     use common::proto::ironclaw::{message_envelope, MessageEnvelope, UploadedFile};
     use common::transport::{LocalTransport, Transport};
@@ -5409,7 +3638,7 @@ mod tests {
     #[test]
     fn telegram_chunks_split_large_text() {
         let text = "x".repeat(9000);
-        let chunks = split_telegram_chunks(&text, 4096);
+        let chunks = split_channel_chunks(&text, 4096);
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0].chars().count(), 4096);
         assert_eq!(chunks[1].chars().count(), 4096);
@@ -5418,7 +3647,7 @@ mod tests {
 
     #[test]
     fn telegram_chunks_prefer_line_boundaries() {
-        let chunks = split_telegram_chunks("first line\nsecond line\nthird", 13);
+        let chunks = split_channel_chunks("first line\nsecond line\nthird", 13);
         assert_eq!(chunks, vec!["first line\n", "second line\n", "third"]);
     }
 
@@ -5499,7 +3728,7 @@ __________
 
     #[test]
     fn telegram_transcript_keeps_last_fifty_turns() {
-        let mut transcript = TelegramTranscript::default();
+        let mut transcript = ChannelTranscript::default();
         for idx in 0..60u64 {
             transcript.push("user", &format!("u{idx}"), idx);
             transcript.push("assistant", &format!("a{idx}"), idx);
@@ -5521,7 +3750,7 @@ __________
         let root = std::env::temp_dir().join("ironclaw-transcript-test");
         let _ = std::fs::remove_dir_all(&root);
         let path = telegram_transcript_path(&root, "telegram-7");
-        let transcript = TelegramTranscript {
+        let transcript = ChannelTranscript {
             messages: vec![ChannelTranscriptMessage {
                 role: "user".to_string(),
                 text: "hello".to_string(),
@@ -5538,22 +3767,31 @@ __________
 
     #[test]
     fn telegram_guest_modes_require_firecracker_without_local_guest_fallback() {
-        let guest_tools =
-            telegram_firecracker_requirement_error(RuntimeExecutionMode::GuestTools, true);
+        let guest_tools = crate::channel::channel_firecracker_requirement_error(
+            RuntimeExecutionMode::GuestTools,
+            true,
+            "telegram",
+        );
         assert_eq!(
             guest_tools,
-            Some("Firecracker required for Telegram tool execution")
+            Some("Firecracker required for Telegram tool execution".to_string())
         );
 
-        let guest_autonomous =
-            telegram_firecracker_requirement_error(RuntimeExecutionMode::GuestAutonomous, true);
+        let guest_autonomous = crate::channel::channel_firecracker_requirement_error(
+            RuntimeExecutionMode::GuestAutonomous,
+            true,
+            "telegram",
+        );
         assert_eq!(
             guest_autonomous,
-            Some("Firecracker required for Telegram tool execution")
+            Some("Firecracker required for Telegram tool execution".to_string())
         );
 
-        let host_only =
-            telegram_firecracker_requirement_error(RuntimeExecutionMode::HostOnly, true);
+        let host_only = crate::channel::channel_firecracker_requirement_error(
+            RuntimeExecutionMode::HostOnly,
+            true,
+            "telegram",
+        );
         assert_eq!(host_only, None);
     }
 
@@ -5797,6 +4035,136 @@ __________
         assert!(!guest_sleeping);
         assert_eq!(msg_id, 5);
         guest_task.await.expect("guest task");
+    }
+
+    #[tokio::test]
+    async fn simultaneous_job_triggers_are_executed_sequentially() {
+        let (host, mut guest) = LocalTransport::pair(16);
+        let mut host_box: Box<dyn Transport> = Box::new(host);
+        let guest_task = tokio::spawn(async move {
+            let run_one = guest.recv().await.expect("run one recv").expect("run one");
+            let call_one = match run_one.payload {
+                Some(message_envelope::Payload::ToolCallRequest(req)) => {
+                    assert_eq!(req.input, "job-one");
+                    req.call_id
+                }
+                other => panic!("expected first job request, got {other:?}"),
+            };
+            guest
+                .send(MessageEnvelope {
+                    user_id: "scheduler".to_string(),
+                    session_id: "scheduler".to_string(),
+                    msg_id: 0,
+                    timestamp_ms: 1,
+                    cap_token: String::new(),
+                    payload: Some(message_envelope::Payload::JobTrigger(
+                        common::proto::ironclaw::JobTrigger {
+                            job_id: "job-two".to_string(),
+                        },
+                    )),
+                })
+                .await
+                .expect("send second trigger");
+            guest
+                .send(MessageEnvelope {
+                    user_id: "owner".to_string(),
+                    session_id: "session".to_string(),
+                    msg_id: 2,
+                    timestamp_ms: 2,
+                    cap_token: String::new(),
+                    payload: Some(message_envelope::Payload::ToolCallResponse(
+                        common::proto::ironclaw::ToolCallResponse {
+                            call_id: call_one,
+                            ok: true,
+                            output: "one".to_string(),
+                        },
+                    )),
+                })
+                .await
+                .expect("send first response");
+            let status_one = guest
+                .recv()
+                .await
+                .expect("status one recv")
+                .expect("status one");
+            match status_one.payload {
+                Some(message_envelope::Payload::JobStatus(status)) => {
+                    assert_eq!(status.job_id, "job-one");
+                    assert_eq!(status.status, "success");
+                }
+                other => panic!("expected first job status, got {other:?}"),
+            }
+            let run_two = guest.recv().await.expect("run two recv").expect("run two");
+            let call_two = match run_two.payload {
+                Some(message_envelope::Payload::ToolCallRequest(req)) => {
+                    assert_eq!(req.input, "job-two");
+                    req.call_id
+                }
+                other => panic!("expected second job request, got {other:?}"),
+            };
+            guest
+                .send(MessageEnvelope {
+                    user_id: "owner".to_string(),
+                    session_id: "session".to_string(),
+                    msg_id: 3,
+                    timestamp_ms: 3,
+                    cap_token: String::new(),
+                    payload: Some(message_envelope::Payload::ToolCallResponse(
+                        common::proto::ironclaw::ToolCallResponse {
+                            call_id: call_two,
+                            ok: false,
+                            output: "two failed".to_string(),
+                        },
+                    )),
+                })
+                .await
+                .expect("send second response");
+            let status_two = guest
+                .recv()
+                .await
+                .expect("status two recv")
+                .expect("status two");
+            match status_two.payload {
+                Some(message_envelope::Payload::JobStatus(status)) => {
+                    assert_eq!(status.job_id, "job-two");
+                    assert_eq!(status.status, "failed");
+                }
+                other => panic!("expected second job status, got {other:?}"),
+            }
+        });
+
+        let mut msg_id = 1u64;
+        let mut guest_sleeping = false;
+        let notification = handle_guest_job_trigger(
+            host_box.as_mut(),
+            "owner",
+            "session",
+            &mut msg_id,
+            &mut guest_sleeping,
+            common::proto::ironclaw::JobTrigger {
+                job_id: "job-one".to_string(),
+            },
+            "test",
+        )
+        .await
+        .expect("handle job triggers");
+        assert_eq!(notification, "one\n\ntwo failed");
+        guest_task.await.expect("guest task");
+    }
+
+    #[tokio::test]
+    async fn join_optional_task_keeps_handle_when_select_branch_is_cancelled() {
+        let mut task = Some(tokio::spawn(async move {
+            std::future::pending::<Result<(), IronclawError>>().await
+        }));
+        tokio::select! {
+            _ = join_optional_task(&mut task, "test") => unreachable!("pending task completed"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+        }
+        assert!(task.is_some());
+        if let Some(handle) = task.take() {
+            handle.abort();
+        }
     }
 
     #[test]

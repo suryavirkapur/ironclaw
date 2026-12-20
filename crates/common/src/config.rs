@@ -209,6 +209,41 @@ pub struct HostWhatsAppConfig {
     pub allowlist: Vec<String>,
     #[serde(default = "default_whatsapp_self_chat")]
     pub self_chat_enabled: bool,
+    /// Group JIDs (or bare group ids) the linked account may answer in.
+    #[serde(default)]
+    pub groups: Vec<String>,
+    /// In allowlisted groups, answer only when the linked account is mentioned
+    /// or when the incoming message replies to one of its messages.
+    #[serde(default = "default_whatsapp_require_mention")]
+    pub require_mention: bool,
+    /// Maximum inbound or outbound media payload accepted by the WhatsApp channel.
+    #[serde(default = "default_whatsapp_max_media_bytes")]
+    pub max_media_bytes: u64,
+    /// Optional OpenAI-compatible audio transcription endpoint configuration.
+    #[serde(default)]
+    pub transcription: HostWhatsAppTranscriptionConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HostWhatsAppTranscriptionConfig {
+    /// Base URL of an OpenAI-compatible API. `/audio/transcriptions` is appended
+    /// unless the value already ends with that path. Empty disables transcription.
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default = "default_whatsapp_transcription_model")]
+    pub model: String,
+    #[serde(default = "default_whatsapp_transcription_api_key_env")]
+    pub api_key_env: String,
+}
+
+impl Default for HostWhatsAppTranscriptionConfig {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            model: default_whatsapp_transcription_model(),
+            api_key_env: default_whatsapp_transcription_api_key_env(),
+        }
+    }
 }
 
 fn default_whatsapp_session_dir() -> String {
@@ -227,6 +262,22 @@ fn default_whatsapp_self_chat() -> bool {
     true
 }
 
+fn default_whatsapp_require_mention() -> bool {
+    true
+}
+
+fn default_whatsapp_max_media_bytes() -> u64 {
+    8 * 1024 * 1024
+}
+
+fn default_whatsapp_transcription_model() -> String {
+    "whisper-1".to_string()
+}
+
+fn default_whatsapp_transcription_api_key_env() -> String {
+    "OPENAI_API_KEY".to_string()
+}
+
 impl Default for HostWhatsAppConfig {
     fn default() -> Self {
         Self {
@@ -236,6 +287,10 @@ impl Default for HostWhatsAppConfig {
             qr_timeout_ms: default_whatsapp_qr_timeout_ms(),
             allowlist: vec![],
             self_chat_enabled: default_whatsapp_self_chat(),
+            groups: vec![],
+            require_mention: default_whatsapp_require_mention(),
+            max_media_bytes: default_whatsapp_max_media_bytes(),
+            transcription: HostWhatsAppTranscriptionConfig::default(),
         }
     }
 }
@@ -717,6 +772,21 @@ mod tests {
         assert_eq!(config.farm.entry_agent.as_deref(), Some("product-manager"));
         assert!(config.telegram.enabled);
         assert_eq!(config.execution_mode, HostExecutionMode::GuestTools);
+    }
+
+    #[test]
+    fn whatsapp_example_config_is_valid() {
+        let config: HostConfig =
+            toml::from_str(include_str!("../../../configs/ironclawd.whatsapp.toml"))
+                .expect("whatsapp example config");
+        assert!(config.whatsapp.enabled);
+        assert!(config.whatsapp.self_chat_enabled);
+        assert!(config.whatsapp.groups.is_empty());
+        assert!(config.whatsapp.require_mention);
+        assert_eq!(config.whatsapp.max_media_bytes, 8 * 1024 * 1024);
+        assert!(config.whatsapp.transcription.base_url.is_empty());
+        assert_eq!(config.whatsapp.transcription.model, "whisper-1");
+        assert_eq!(config.whatsapp.transcription.api_key_env, "OPENAI_API_KEY");
     }
 
     #[test]
