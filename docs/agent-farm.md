@@ -82,9 +82,9 @@ only administrators may access `/api/admin/*`. Agent, task, and artifact reads a
 the principal's agent scope and return 404 across an isolation boundary. Every protected request,
 including denials, is written to `control_plane_audit` with a request ID and authorization decision.
 
-Browser WebSockets use a one-time, agent-bound ticket obtained from `POST /api/auth/ws-ticket`, so
-the bearer token is not placed in the WebSocket URL. The workspace accepts a token through a
-prompt and retains it only in the browser tab's session storage.
+The desktop workspace uses a one-time, agent-bound ticket from `POST /api/auth/ws-ticket`,
+so the bearer token is not placed in the WebSocket URL. Set `IRONCLAW_TOKEN` when the
+control plane requires a bearer.
 
 The daemon refuses a non-loopback bind when control-plane authentication is disabled.
 Terminate TLS in a trusted reverse proxy and forward only to Ironclaw's loopback listener. The
@@ -94,11 +94,10 @@ rather than cookies, cross-site form requests cannot authenticate as the operato
 
 ```text
 GET  /api/farm/agents
+POST /api/farm/agents
 GET  /api/farm/marketplace
 GET  /api/farm/agents/{agent_id}/capabilities
-GET  /api/farm/agents/{agent_id}/source
-PUT  /api/farm/agents/{agent_id}/source
-PUT  /api/farm/agents/{agent_id}/wasm-tools/{tool_id}/module
+POST /api/farm/agents/{agent_id}/tools
 GET  /a2a/{agent_id}/.well-known/agent-card.json
 GET  /api/farm/tasks
 POST /api/farm/tasks
@@ -111,31 +110,24 @@ Task creation is checked against both sides of the A2A ACL. Tasks are stored ato
 `<users_root>/_farm/tasks.json` and carry context, parent, requester, assignee, skill, and
 delegation-depth fields.
 
-## Marketplace and Source Editing
+## Agent tool marketplace
 
-The workspace marketplace is generated from the same farm registry as task routing. It lists:
+`GET /api/farm/marketplace` returns a catalog of installable tools (local Wasm tools, MCP
+servers, and A2A skills) built from the same farm registry as task routing, together with a
+`how_tools_load` explanation. Each entry reports its access level (`open`, `restricted`, or
+`blocked`) and the agents it is already installed on; entries are filtered by the caller's
+control-plane agent scope.
 
-- A2A skills exposed by agents;
-- local Wasm tools;
-- MCP plugin surfaces;
-- MCP server records;
-- MCP credential/transport connections;
-- MCP tool and resource calls.
+`POST /api/farm/agents/{agent_id}/tools` with `{"tool_id": "..."}` installs a listing on an
+agent. `POST /api/farm/agents` creates a new agent manifest (id, name, role, optional
+`reports_to`, skill, and initial tools). Both rewrite the manifests under
+`farm.manifests_dir` and hot-reload the registry; the agent picks up the new catalog on its
+next VM start.
 
-The dashboard reads this through `GET /api/farm/marketplace`, filtered by the caller's
-control-plane agent scope. Selecting an item opens the inspector with effect, approval, scopes,
-data classes, schemas, and source editing.
-
-`GET /api/farm/agents/{agent_id}/source` returns the current agent manifest TOML and declared
-Wasm modules. `PUT /api/farm/agents/{agent_id}/source` validates the TOML as an
-`AgentManifest`, requires the manifest ID to match the route, and writes it atomically. Saved
-manifest changes require a daemon reload or future registry hot reload before they affect live
-routing.
-
-`PUT /api/farm/agents/{agent_id}/wasm-tools/{tool_id}/module` replaces a declared Wasm module
-with base64-encoded bytes. The host only allows this when the agent manifest enables Wasm
-creation or publishing, checks the standard Wasm magic header, and writes only under the agent's
-configured `wasm.tools_dir`.
+Restricted listings install only when the agent manifest's `[marketplace].allow` list names
+them. `[marketplace].deny` on the agent and the farm-wide `farm.marketplace_deny` always block;
+a non-empty `farm.marketplace_allow` limits the whole farm to the listed ids. The desktop
+workspace (`ironclaw-app`) uses these endpoints for its marketplace and create-agent dialog.
 
 ## Immutable cross-VM artifacts
 

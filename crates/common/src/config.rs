@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HostConfig {
     pub server: HostServerConfig,
+    /// Retained so existing `ironclawd.toml` files with `[ui]` still parse.
+    /// The host no longer serves a web frontend.
+    #[serde(default)]
     pub ui: HostUiConfig,
     pub firecracker: HostFirecrackerConfig,
     pub storage: HostStorageConfig,
@@ -143,9 +146,11 @@ pub struct HostServerConfig {
     pub port: u16,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct HostUiConfig {
+    #[serde(default)]
     pub mount: String,
+    #[serde(default)]
     pub index_file: String,
 }
 
@@ -483,10 +488,7 @@ impl HostConfig {
                 bind: "127.0.0.1".to_string(),
                 port: 9938,
             },
-            ui: HostUiConfig {
-                mount: "/ui".to_string(),
-                index_file: "index.html".to_string(),
-            },
+            ui: HostUiConfig::default(),
             firecracker: HostFirecrackerConfig {
                 enabled: false,
                 enable_network: default_firecracker_network(),
@@ -538,6 +540,13 @@ pub struct HostFarmConfig {
     /// an agent guest.
     #[serde(default)]
     pub mcp_credential_env: std::collections::BTreeMap<String, String>,
+    /// Farm-wide marketplace allowlist. Empty means every listing is eligible
+    /// unless denied or restricted by the listing itself.
+    #[serde(default)]
+    pub marketplace_allow: Vec<String>,
+    /// Farm-wide marketplace denylist. These listing ids cannot be installed.
+    #[serde(default)]
+    pub marketplace_deny: Vec<String>,
 }
 
 fn default_agent_manifests_dir() -> PathBuf {
@@ -552,6 +561,8 @@ impl Default for HostFarmConfig {
             public_base_url: None,
             entry_agent: None,
             mcp_credential_env: std::collections::BTreeMap::new(),
+            marketplace_allow: Vec::new(),
+            marketplace_deny: Vec::new(),
         }
     }
 }
@@ -1113,7 +1124,7 @@ fn default_requests_per_minute() -> u32 {
 }
 
 fn default_requests_per_hour() -> u32 {
-    1000
+    10_000
 }
 
 impl Default for HostRateLimitConfig {

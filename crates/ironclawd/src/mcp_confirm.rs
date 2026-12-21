@@ -225,7 +225,7 @@ mod tests {
             read_only: vec!["search_messages".to_string()],
         };
         let gateway = McpGateway::new(
-            Arc::new(FarmRegistry::default()),
+            Arc::new(std::sync::RwLock::new(FarmRegistry::default())),
             HostFarmConfig::default(),
             HostAssistantConfig {
                 agent: Some("assistant".to_string()),

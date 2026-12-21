@@ -2,8 +2,9 @@
 
 Self-hosted AI agents, each in its own Firecracker microVM.
 
-Install the daemon and the CLI. The first time `ironclawd` starts and the host
-looks usable, it writes a config home and then runs from that home.
+Install the daemon, the CLI, and the desktop workspace. The first time
+`ironclawd` starts and the host looks usable, it writes a config home and then
+runs from that home.
 
 ## Install
 
@@ -12,9 +13,10 @@ Linux x86_64 with KVM. From a clone:
 ```bash
 cargo install --path crates/ironclawd --features firecracker --locked
 cargo install --path crates/ironclaw-cli --locked
+cargo install --path crates/ironclaw-app --locked
 ```
 
-That puts `ironclawd` and `ironclaw` on your PATH. You also need:
+That puts `ironclawd`, `ironclaw`, and `ironclaw-app` on your PATH. You also need:
 
 - [Firecracker](https://github.com/firecracker-microvm/firecracker/releases) as `firecracker`
 - read/write access to `/dev/kvm`
@@ -66,7 +68,15 @@ ironclaw doctor
 ironclaw chat
 ```
 
-The workspace is at [http://127.0.0.1:9938/ui](http://127.0.0.1:9938/ui).
+The desktop workspace is `ironclaw-app`. It is a native GPUI app: first pick the
+daemon config folder (the directory that contains `ironclawd.toml`), then the
+app opens that folder in the file manager and connects to the daemon listed in
+the config (`[server] bind` / `port`). You can still override the URL with
+`IRONCLAW_URL` and set `IRONCLAW_TOKEN` if the control plane requires a bearer.
+
+```bash
+ironclaw-app
+```
 
 To write the home and exit without listening:
 
@@ -130,7 +140,7 @@ id = "research"
 description = "Research a question and return a sourced brief."
 ```
 
-Open [http://127.0.0.1:9938/ui](http://127.0.0.1:9938/ui) and pick an agent.
+Open `ironclaw-app` and pick an agent.
 Delegation only happens when both `delegate_to` and `accept_from` allow it.
 
 The five-person engineering demo is the same idea, with Telegram optional:
@@ -196,6 +206,7 @@ crates/           Rust workspace
   tools/          built-in guest tools (bash, files, browser, code exec)
   channels/       Telegram / WhatsApp Cloud webhook parsing
   farm/           multi-agent farm: manifests, registry, marketplace
+  ironclaw-app/   native GPUI desktop workspace
   memory/ security/ heartbeat/ ironclaw-cli/
 core-agent-memory/  standalone agent memory engine (separate workspace)
 configs/          example ironclawd / irowclaw configs
@@ -203,7 +214,6 @@ examples/         sample agent organisations, engineering-team demo, fixtures
 docs/             guides, spec, changelog
 rootfs/ kernels/  guest image sources (build output is git-ignored)
 scripts/          build, smoke-test and demo scripts
-ui/               web dashboard served by ironclawd
 ```
 
 The thesis version of IronClaw (report, paper, experiments) is the

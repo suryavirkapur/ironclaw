@@ -4,7 +4,7 @@ use farm::FarmRegistry;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 
 type McpSessionKey = (String, String);
@@ -13,7 +13,7 @@ type McpSessionCache = HashMap<McpSessionKey, Option<String>>;
 #[derive(Clone)]
 pub struct McpGateway {
     client: reqwest::Client,
-    registry: Arc<FarmRegistry>,
+    registry: Arc<RwLock<FarmRegistry>>,
     config: Arc<HostFarmConfig>,
     assistant: Arc<HostAssistantConfig>,
     personal_agent_id: String,
@@ -137,7 +137,7 @@ impl McpPostError {
 
 impl McpGateway {
     pub fn new(
-        registry: Arc<FarmRegistry>,
+        registry: Arc<RwLock<FarmRegistry>>,
         config: HostFarmConfig,
         assistant: HostAssistantConfig,
         credential_broker: CredentialBroker,
@@ -252,7 +252,8 @@ impl McpGateway {
     }
 
     fn resolve_access(&self, subject: &str, server_id: &str) -> Result<ResolvedMcpServer, String> {
-        let farm_record = self.registry.get(subject);
+        let registry = self.registry.read().unwrap_or_else(|err| err.into_inner());
+        let farm_record = registry.get(subject);
         if let Some(record) = farm_record {
             if let Some(server) = record
                 .manifest
@@ -542,7 +543,7 @@ mod tests {
             ..Default::default()
         };
         McpGateway::new(
-            Arc::new(FarmRegistry::default()),
+            Arc::new(std::sync::RwLock::new(FarmRegistry::default())),
             HostFarmConfig::default(),
             assistant,
             CredentialBroker::open(store_path).expect("broker"),
@@ -627,7 +628,7 @@ tools = ["search_messages"]
         };
         let directory = tempfile::tempdir().expect("tempdir");
         let gateway = McpGateway::new(
-            Arc::new(registry),
+            Arc::new(RwLock::new(registry)),
             HostFarmConfig::default(),
             assistant,
             CredentialBroker::open(&directory.path().join("oauth.json")).expect("broker"),
@@ -679,7 +680,7 @@ tools = ["search_messages"]
             .await
             .expect("credential");
         let gateway = McpGateway::new(
-            Arc::new(registry),
+            Arc::new(RwLock::new(registry)),
             HostFarmConfig::default(),
             HostAssistantConfig::default(),
             broker,
@@ -710,7 +711,7 @@ tools = ["search_messages"]
             .mcp_credential_env
             .insert("gmail".to_string(), ENV_NAME.to_string());
         let gateway = McpGateway::new(
-            Arc::new(FarmRegistry::default()),
+            Arc::new(std::sync::RwLock::new(FarmRegistry::default())),
             config,
             assistant,
             CredentialBroker::open(&directory.path().join("oauth.json")).expect("broker"),
@@ -864,7 +865,7 @@ tools = ["search_messages"]
             ..Default::default()
         };
         let gateway = McpGateway::new(
-            Arc::new(FarmRegistry::default()),
+            Arc::new(std::sync::RwLock::new(FarmRegistry::default())),
             HostFarmConfig::default(),
             assistant,
             broker,

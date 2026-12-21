@@ -642,7 +642,7 @@ async fn execute_telegram_team_command(
                 .list()
                 .map_err(|err| IronclawError::new(err.to_string()))?;
             let mut lines = vec!["Engineering team".to_string()];
-            for record in state.farm_registry.agents() {
+            for record in state.farm().agents() {
                 let active = tasks
                     .iter()
                     .filter(|task| task.assignee == record.manifest.id && !task.state.terminal())
@@ -667,7 +667,7 @@ async fn execute_telegram_team_command(
             session.user_id
         )),
         TelegramTeamCommand::Agent(Some(agent_id)) => {
-            let Some(record) = state.farm_registry.get(&agent_id) else {
+            let Some(record) = state.farm().get(&agent_id).cloned() else {
                 return Ok(format!(
                     "Unknown agent: {agent_id}. Use /team to list agents."
                 ));

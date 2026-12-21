@@ -198,5 +198,7 @@ fn hyphenated_and_quoted_queries_do_not_break_fts() {
         hybrid_search(&conn, query, 5, &cfg()).expect("hybrid search must not error");
     }
     let found = retrieve_memories(&conn, "owner", "follow-up", 10, 100).expect("retrieve");
-    assert!(found.iter().any(|item| item.memory.text.contains("landlord")));
+    assert!(found
+        .iter()
+        .any(|item| item.memory.text.contains("landlord")));
 }

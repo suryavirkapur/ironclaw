@@ -2,17 +2,13 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode};
 use axum::middleware::{self, Next};
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::{Component, Path as FsPath, PathBuf};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 use utoipa::{IntoParams, OpenApi, ToSchema};
-use utoipa_scalar::{Scalar, Servable};
 
 use crate::AppState;
 
@@ -87,7 +83,7 @@ use crate::AppState;
 )]
 pub struct ApiDoc;
 
-/// build the complete router with openapi + scalar ui
+/// build the complete router, including generated OpenAPI JSON for tests and clients
 pub fn build_router(state: AppState) -> Router {
     let public_routes = Router::new()
         // health
@@ -124,19 +120,18 @@ pub fn build_router(state: AppState) -> Router {
         // heartbeat
         .route("/api/admin/heartbeat", get(admin_heartbeat_status))
         // agent farm control plane
-        .route("/api/farm/agents", get(farm_agents_list))
+        .route(
+            "/api/farm/agents",
+            get(farm_agents_list).post(farm_agent_create),
+        )
         .route("/api/farm/marketplace", get(farm_marketplace))
         .route(
             "/api/farm/agents/{agent_id}/capabilities",
             get(farm_agent_capabilities),
         )
         .route(
-            "/api/farm/agents/{agent_id}/source",
-            get(farm_agent_source).put(farm_agent_source_update),
-        )
-        .route(
-            "/api/farm/agents/{agent_id}/wasm-tools/{tool_id}/module",
-            put(farm_agent_wasm_module_update),
+            "/api/farm/agents/{agent_id}/tools",
+            post(farm_agent_install_tool),
         )
         .route(
             "/api/farm/tasks",
@@ -155,10 +150,7 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             control_plane_auth,
         ));
-    public_routes
-        .merge(protected_routes)
-        .with_state(state)
-        .merge(Scalar::with_url("/api/docs", ApiDoc::openapi()))
+    public_routes.merge(protected_routes).with_state(state)
 }
 
 #[derive(Deserialize)]
@@ -397,6 +389,10 @@ pub struct FarmAgentSummary {
     pub wasm_tools: usize,
     pub mcp_servers: usize,
     pub a2a_skills: usize,
+    #[serde(default)]
+    pub marketplace_allow: Vec<String>,
+    #[serde(default)]
+    pub marketplace_deny: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -409,48 +405,6 @@ struct CreateFarmTaskRequest {
     parent_task_id: Option<String>,
     #[serde(default)]
     input: Value,
-}
-
-#[derive(Debug, Serialize)]
-struct FarmAgentSourceResponse {
-    agent_id: String,
-    manifest_path: String,
-    manifest_toml: String,
-    wasm_tools: Vec<FarmWasmSource>,
-    restart_required_after_save: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct FarmWasmSource {
-    id: String,
-    module: String,
-    editable: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateFarmAgentSourceRequest {
-    manifest_toml: String,
-}
-
-#[derive(Debug, Serialize)]
-struct UpdateFarmAgentSourceResponse {
-    agent_id: String,
-    status: String,
-    restart_required: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateWasmModuleRequest {
-    base64: String,
-}
-
-#[derive(Debug, Serialize)]
-struct UpdateWasmModuleResponse {
-    agent_id: String,
-    tool_id: String,
-    module: String,
-    bytes_written: usize,
-    status: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -499,35 +453,135 @@ async fn farm_agents_list(
 ) -> Json<Vec<FarmAgentSummary>> {
     Json(
         state
-            .farm_registry
+            .farm()
             .agents()
             .filter(|record| principal.allows_agent(&record.manifest.id))
-            .map(|record| FarmAgentSummary {
-                id: record.manifest.id.clone(),
-                name: record.manifest.name.clone(),
-                role: record.manifest.role.clone(),
-                reports_to: record.manifest.reports_to.clone(),
-                enabled: record.manifest.enabled,
-                memory_engine: record.manifest.memory.engine.clone(),
-                revision: record.revision.clone(),
-                wasm_tools: record.manifest.wasm_tools.len(),
-                mcp_servers: record.manifest.mcp.len(),
-                a2a_skills: record.manifest.skills.len(),
-            })
+            .map(farm_agent_summary)
             .collect(),
+    )
+}
+
+fn farm_agent_summary(record: &farm::AgentRecord) -> FarmAgentSummary {
+    FarmAgentSummary {
+        id: record.manifest.id.clone(),
+        name: record.manifest.name.clone(),
+        role: record.manifest.role.clone(),
+        reports_to: record.manifest.reports_to.clone(),
+        enabled: record.manifest.enabled,
+        memory_engine: record.manifest.memory.engine.clone(),
+        revision: record.revision.clone(),
+        wasm_tools: record.manifest.wasm_tools.len(),
+        mcp_servers: record.manifest.mcp.len(),
+        a2a_skills: record.manifest.skills.len(),
+        marketplace_allow: record.manifest.marketplace.allow.clone(),
+        marketplace_deny: record.manifest.marketplace.deny.clone(),
+    }
+}
+
+fn farm_write_error(err: impl std::fmt::Display) -> (StatusCode, Json<ApiError>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ApiError::new(err.to_string())),
+    )
+}
+
+fn farm_marketplace_gate(state: &AppState) -> farm::MarketplaceGate {
+    farm::MarketplaceGate::from_lists(
+        state.host_config.farm.marketplace_allow.clone(),
+        state.host_config.farm.marketplace_deny.clone(),
     )
 }
 
 async fn farm_marketplace(
     State(state): State<AppState>,
     Extension(principal): Extension<security::ControlPlanePrincipal>,
-) -> Json<Vec<farm::MarketplaceItem>> {
-    Json(
-        farm::marketplace::catalog(&state.farm_registry)
-            .into_iter()
-            .filter(|item| principal.allows_agent(&item.agent_id))
-            .collect(),
+) -> Json<farm::MarketplaceCatalog> {
+    let mut catalog = farm::catalog_with(&state.farm(), &farm_marketplace_gate(&state));
+    catalog.entries.retain(|entry| {
+        entry
+            .installed_on
+            .iter()
+            .any(|id| principal.allows_agent(id))
+            || principal.allows_agent("*")
+            || entry.installed_on.is_empty()
+    });
+    Json(catalog)
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateFarmAgentRequest {
+    id: String,
+    name: String,
+    role: String,
+    #[serde(default)]
+    reports_to: Option<String>,
+    #[serde(default)]
+    skill_id: Option<String>,
+    #[serde(default)]
+    skill_description: Option<String>,
+    #[serde(default)]
+    tools: Vec<String>,
+}
+
+async fn farm_agent_create(
+    State(state): State<AppState>,
+    Extension(principal): Extension<security::ControlPlanePrincipal>,
+    Json(request): Json<CreateFarmAgentRequest>,
+) -> Result<Json<FarmAgentSummary>, (StatusCode, Json<ApiError>)> {
+    let spec = farm::CreateAgentSpec {
+        id: request.id.clone(),
+        name: request.name,
+        role: request.role,
+        reports_to: request.reports_to,
+        skill_id: request.skill_id,
+        skill_description: request.skill_description,
+        tools: request.tools,
+    };
+    let snapshot = state.farm().clone();
+    let changed = farm::create_agent_with(&snapshot, spec, &farm_marketplace_gate(&state))
+        .map_err(farm_write_error)?;
+    state.persist_farm(&changed).map_err(farm_write_error)?;
+    let record = state
+        .farm()
+        .get(request.id.trim())
+        .cloned()
+        .ok_or_else(|| farm_write_error("created agent was not registered"))?;
+    if !principal.allows_agent(&record.manifest.id) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ApiError::new(
+                "created agent is outside this principal's scope",
+            )),
+        ));
+    }
+    Ok(Json(farm_agent_summary(&record)))
+}
+
+#[derive(Debug, Deserialize)]
+struct InstallFarmToolRequest {
+    tool_id: String,
+}
+
+async fn farm_agent_install_tool(
+    State(state): State<AppState>,
+    Extension(principal): Extension<security::ControlPlanePrincipal>,
+    Path(agent_id): Path<String>,
+    Json(request): Json<InstallFarmToolRequest>,
+) -> Result<Json<farm::MarketplaceCatalog>, (StatusCode, Json<ApiError>)> {
+    require_agent_access(&principal, &agent_id)?;
+    let snapshot = state.farm().clone();
+    let changed = farm::install_with(
+        &snapshot,
+        &agent_id,
+        &request.tool_id,
+        &farm_marketplace_gate(&state),
     )
+    .map_err(farm_write_error)?;
+    state.persist_farm(&changed).map_err(farm_write_error)?;
+    Ok(Json(farm::catalog_with(
+        &state.farm(),
+        &farm_marketplace_gate(&state),
+    )))
 }
 
 async fn farm_agent_capabilities(
@@ -537,143 +591,10 @@ async fn farm_agent_capabilities(
 ) -> Result<Json<Vec<farm::Capability>>, (StatusCode, Json<ApiError>)> {
     require_agent_access(&principal, &agent_id)?;
     state
-        .farm_registry
+        .farm()
         .capabilities_for(&agent_id)
         .map(Json)
         .map_err(|err| (StatusCode::NOT_FOUND, Json(ApiError::new(err.to_string()))))
-}
-
-async fn farm_agent_source(
-    State(state): State<AppState>,
-    Extension(principal): Extension<security::ControlPlanePrincipal>,
-    Path(agent_id): Path<String>,
-) -> Result<Json<FarmAgentSourceResponse>, (StatusCode, Json<ApiError>)> {
-    require_agent_access(&principal, &agent_id)?;
-    let record = state.farm_registry.get(&agent_id).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ApiError::new(format!("agent not found: {agent_id}"))),
-        )
-    })?;
-    let manifest_toml =
-        std::fs::read_to_string(&record.manifest_path).map_err(|err| manifest_io_error(err))?;
-    Ok(Json(FarmAgentSourceResponse {
-        agent_id,
-        manifest_path: display_path(&record.manifest_path),
-        manifest_toml,
-        wasm_tools: record
-            .manifest
-            .wasm_tools
-            .iter()
-            .map(|tool| FarmWasmSource {
-                id: tool.id.clone(),
-                module: tool.module.display().to_string(),
-                editable: record.manifest.wasm.may_create || record.manifest.wasm.may_publish,
-            })
-            .collect(),
-        restart_required_after_save: true,
-    }))
-}
-
-async fn farm_agent_source_update(
-    State(state): State<AppState>,
-    Extension(principal): Extension<security::ControlPlanePrincipal>,
-    Path(agent_id): Path<String>,
-    Json(request): Json<UpdateFarmAgentSourceRequest>,
-) -> Result<Json<UpdateFarmAgentSourceResponse>, (StatusCode, Json<ApiError>)> {
-    require_agent_access(&principal, &agent_id)?;
-    let record = state.farm_registry.get(&agent_id).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ApiError::new(format!("agent not found: {agent_id}"))),
-        )
-    })?;
-    let manifest = farm::AgentManifest::from_toml(&request.manifest_toml).map_err(|err| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ApiError::new(format!("manifest is invalid: {err}"))),
-        )
-    })?;
-    if manifest.id != agent_id {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ApiError::new(format!(
-                "manifest id {} does not match route agent {agent_id}",
-                manifest.id
-            ))),
-        ));
-    }
-    write_atomic_text(&record.manifest_path, &request.manifest_toml).map_err(manifest_io_error)?;
-    Ok(Json(UpdateFarmAgentSourceResponse {
-        agent_id,
-        status: "saved".to_string(),
-        restart_required: true,
-    }))
-}
-
-async fn farm_agent_wasm_module_update(
-    State(state): State<AppState>,
-    Extension(principal): Extension<security::ControlPlanePrincipal>,
-    Path((agent_id, tool_id)): Path<(String, String)>,
-    Json(request): Json<UpdateWasmModuleRequest>,
-) -> Result<Json<UpdateWasmModuleResponse>, (StatusCode, Json<ApiError>)> {
-    require_agent_access(&principal, &agent_id)?;
-    let record = state.farm_registry.get(&agent_id).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ApiError::new(format!("agent not found: {agent_id}"))),
-        )
-    })?;
-    if !(record.manifest.wasm.may_create || record.manifest.wasm.may_publish) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(ApiError::new("agent manifest does not permit Wasm editing")),
-        ));
-    }
-    let tool = record
-        .manifest
-        .wasm_tools
-        .iter()
-        .find(|candidate| candidate.id == tool_id)
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ApiError::new(format!("Wasm tool not found: {tool_id}"))),
-            )
-        })?;
-    let bytes = BASE64.decode(request.base64.trim()).map_err(|err| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ApiError::new(format!("Wasm module must be base64: {err}"))),
-        )
-    })?;
-    if !bytes.starts_with(b"\0asm") {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ApiError::new(
-                "Wasm module is missing the standard magic header",
-            )),
-        ));
-    }
-    let tools_root = safe_child_path(
-        record
-            .manifest_path
-            .parent()
-            .unwrap_or_else(|| FsPath::new(".")),
-        &record.manifest.wasm.tools_dir,
-    )?;
-    let module_path = safe_child_path(&tools_root, &tool.module)?;
-    if let Some(parent) = module_path.parent() {
-        std::fs::create_dir_all(parent).map_err(manifest_io_error)?;
-    }
-    std::fs::write(&module_path, &bytes).map_err(manifest_io_error)?;
-    Ok(Json(UpdateWasmModuleResponse {
-        agent_id,
-        tool_id,
-        module: tool.module.display().to_string(),
-        bytes_written: bytes.len(),
-        status: "saved".to_string(),
-    }))
 }
 
 async fn farm_agent_card(
@@ -692,7 +613,7 @@ async fn farm_agent_card(
             )
         });
     state
-        .farm_registry
+        .farm()
         .agent_card(&agent_id, &base_url)
         .map(Json)
         .map_err(|err| (StatusCode::NOT_FOUND, Json(ApiError::new(err.to_string()))))
@@ -848,53 +769,6 @@ fn hidden_artifact(artifact_id: &str) -> (StatusCode, Json<ApiError>) {
     )
 }
 
-fn display_path(path: &FsPath) -> String {
-    path.to_string_lossy().into_owned()
-}
-
-fn write_atomic_text(path: &FsPath, contents: &str) -> Result<(), std::io::Error> {
-    let temporary = path.with_extension(format!(
-        "{}.tmp",
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or("toml")
-    ));
-    std::fs::write(&temporary, contents)?;
-    std::fs::rename(temporary, path)
-}
-
-fn safe_child_path(
-    root: &FsPath,
-    relative: &FsPath,
-) -> Result<PathBuf, (StatusCode, Json<ApiError>)> {
-    if relative.as_os_str().is_empty()
-        || relative.is_absolute()
-        || relative.components().any(|part| {
-            matches!(
-                part,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-    {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ApiError::new(
-                "path must be relative and stay inside the agent directory",
-            )),
-        ));
-    }
-    Ok(root.join(relative))
-}
-
-fn manifest_io_error(error: std::io::Error) -> (StatusCode, Json<ApiError>) {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(ApiError::new(format!(
-            "manifest source I/O failed: {error}"
-        ))),
-    )
-}
-
 async fn farm_task_create(
     State(state): State<AppState>,
     Extension(principal): Extension<security::ControlPlanePrincipal>,
@@ -911,7 +785,7 @@ async fn farm_task_create(
     require_agent_access(&principal, &requester_agent)?;
     require_agent_access(&principal, &request.assignee)?;
     let allowed = state
-        .farm_registry
+        .farm()
         .capabilities_for(&requester_agent)
         .map_err(|err| (StatusCode::FORBIDDEN, Json(ApiError::new(err.to_string()))))?
         .into_iter()
@@ -975,8 +849,9 @@ async fn farm_task_create(
         .map(|task| task.delegation_depth.saturating_add(1))
         .unwrap_or(0);
     let requester = state
-        .farm_registry
+        .farm()
         .get(&requester_agent)
+        .cloned()
         .expect("capability lookup proved requester exists");
     if depth > requester.manifest.a2a.max_delegation_depth {
         return Err((
@@ -986,8 +861,9 @@ async fn farm_task_create(
     }
 
     let assignee = state
-        .farm_registry
+        .farm()
         .get(&request.assignee)
+        .cloned()
         .expect("capability lookup proved assignee exists");
     let active_tasks = state
         .farm_tasks
@@ -1915,128 +1791,174 @@ mod api_test {
         std::env::remove_var("OPENAI_API_KEY");
     }
 
+    fn copy_agent_manifests(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().extension().and_then(|value| value.to_str()) == Some("toml") {
+                std::fs::copy(entry.path(), dst.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn marketplace_source_and_wasm_edit_endpoints_work() {
+    async fn marketplace_lists_tools_and_creates_agents() {
         let _guard = AUTH_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
-        std::env::set_var("OPENAI_API_KEY", "test-only-api-key");
         let agents_dir = temp.path().join("agents");
-        std::fs::create_dir_all(&agents_dir).unwrap();
-        let manifest_path = agents_dir.join("builder.agent.toml");
-        let manifest = r#"
-id = "builder"
-name = "Builder"
-role = "Builds tools"
-
-[wasm]
-may_create = true
-
-[[wasm_tools]]
-id = "lint"
-module = "lint.wasm"
-description = "Lint files"
-
-[[skills]]
-id = "ship_change"
-description = "Ship a change"
-"#;
-        std::fs::write(&manifest_path, manifest).unwrap();
-
+        copy_agent_manifests(
+            &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/engineering-team/agents"),
+            &agents_dir,
+        );
+        let token = "org-a-control-plane-token-00000003".to_string();
+        std::env::set_var("IRONCLAW_TEST_ORG_A_TOKEN", &token);
+        std::env::set_var("OPENAI_API_KEY", "test-only-api-key");
         let mut config = common::config::HostConfig::default_for_local(temp.path().join("users"));
         config.execution_mode = HostExecutionMode::HostOnly;
         config.farm.enabled = true;
-        config.farm.manifests_dir = agents_dir.clone();
-        config.farm.entry_agent = Some("builder".to_string());
-        config.security.control_plane.enabled = false;
-        let router = build_router(AppState::new(config).unwrap());
+        config.farm.manifests_dir = agents_dir;
+        config.farm.entry_agent = Some("product-manager".to_string());
+        config.security.control_plane.enabled = true;
+        config.security.control_plane.principals = vec![HostControlPlanePrincipalConfig {
+            id: "alice".to_string(),
+            organization_id: "org-a".to_string(),
+            role: HostControlPlaneRole::Admin,
+            token_env: "IRONCLAW_TEST_ORG_A_TOKEN".to_string(),
+            default_agent: "product-manager".to_string(),
+            allowed_agents: Vec::new(),
+        }];
+        let state = AppState::new(config).unwrap();
+        let router = build_router(state);
 
-        let marketplace = router
+        let catalog = router
             .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/farm/marketplace")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(authorized_request("/api/farm/marketplace", &token))
             .await
             .unwrap();
-        assert_eq!(marketplace.status(), StatusCode::OK);
-        let marketplace_body = to_bytes(marketplace.into_body(), 64 * 1024).await.unwrap();
-        let marketplace: serde_json::Value = serde_json::from_slice(&marketplace_body).unwrap();
-        assert!(marketplace
+        assert_eq!(catalog.status(), StatusCode::OK);
+        let catalog_body = to_bytes(catalog.into_body(), 256 * 1024).await.unwrap();
+        let catalog_json: serde_json::Value = serde_json::from_slice(&catalog_body).unwrap();
+        assert!(catalog_json["how_tools_load"]
+            .as_str()
+            .unwrap()
+            .contains("FarmRegistry"));
+        assert!(catalog_json["entries"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|item| item["kind"] == "wasm_tool"));
-
-        let source = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/farm/agents/builder/source")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(source.status(), StatusCode::OK);
-
-        let invalid_update = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri("/api/farm/agents/builder/source")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        serde_json::json!({"manifest_toml": manifest.replace("builder", "other")})
-                            .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(invalid_update.status(), StatusCode::BAD_REQUEST);
-
-        let updated = manifest.replace("Builds tools", "Builds marketplace tools");
-        let valid_update = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri("/api/farm/agents/builder/source")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        serde_json::json!({"manifest_toml": updated}).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(valid_update.status(), StatusCode::OK);
-        assert!(std::fs::read_to_string(&manifest_path)
+            .any(|entry| entry["id"] == "wasm.cluster_logs"));
+        let github = catalog_json["entries"]
+            .as_array()
             .unwrap()
-            .contains("Builds marketplace tools"));
+            .iter()
+            .find(|entry| entry["id"] == "mcp.github")
+            .unwrap();
+        assert_eq!(github["access"], "restricted");
 
-        let module_update = router
+        let created = router
+            .clone()
             .oneshot(
                 Request::builder()
-                    .method("PUT")
-                    .uri("/api/farm/agents/builder/wasm-tools/lint/module")
+                    .method("POST")
+                    .uri("/api/farm/agents")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        serde_json::json!({"base64": BASE64.encode(b"\0asm\x01\0\0\0")})
-                            .to_string(),
+                        serde_json::json!({
+                            "id": "qa",
+                            "name": "Quinn",
+                            "role": "QA Engineer",
+                            "reports_to": "engineering-lead",
+                            "skill_id": "verify_release",
+                            "skill_description": "Verify a release.",
+                            "tools": ["wasm.test_runner"]
+                        })
+                        .to_string(),
                     ))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(module_update.status(), StatusCode::OK);
-        assert_eq!(
-            std::fs::read(agents_dir.join("tools").join("lint.wasm")).unwrap(),
-            b"\0asm\x01\0\0\0"
-        );
+        assert_eq!(created.status(), StatusCode::OK, "{:?}", created);
+        let created_body = to_bytes(created.into_body(), 64 * 1024).await.unwrap();
+        let created_json: serde_json::Value = serde_json::from_slice(&created_body).unwrap();
+        assert_eq!(created_json["id"], "qa");
+        assert_eq!(created_json["wasm_tools"], 1);
+
+        let installed = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/farm/agents/qa/tools")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"tool_id": "wasm.diff_review"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(installed.status(), StatusCode::OK);
+        let installed_body = to_bytes(installed.into_body(), 256 * 1024).await.unwrap();
+        let installed_json: serde_json::Value = serde_json::from_slice(&installed_body).unwrap();
+        let diff_review = installed_json["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "wasm.diff_review")
+            .unwrap();
+        assert!(diff_review["installed_on"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == "qa"));
+
+        let restricted = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/farm/agents/qa/tools")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"tool_id": "mcp.observability"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restricted.status(), StatusCode::BAD_REQUEST);
+        let restricted_body = to_bytes(restricted.into_body(), 64 * 1024).await.unwrap();
+        let restricted_json: serde_json::Value = serde_json::from_slice(&restricted_body).unwrap();
+        assert!(restricted_json["error"]
+            .as_str()
+            .unwrap()
+            .contains("restricted"));
+
+        let denied = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/farm/agents/product-manager/tools")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"tool_id": "mcp.github"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        let denied_body = to_bytes(denied.into_body(), 64 * 1024).await.unwrap();
+        let denied_json: serde_json::Value = serde_json::from_slice(&denied_body).unwrap();
+        assert!(denied_json["error"].as_str().unwrap().contains("deny"));
+
+        std::env::remove_var("IRONCLAW_TEST_ORG_A_TOKEN");
         std::env::remove_var("OPENAI_API_KEY");
     }
 }

@@ -46,7 +46,6 @@ use daemon::GatewayCommand;
 use farm::{FarmRegistry, FarmTask, TaskLedger, TaskState};
 use futures::{SinkExt, StreamExt};
 use host_tools::{run_host_tool_with_policy, truncate_tool_output};
-use include_dir::{include_dir, Dir};
 use llm_client::{ConversationMessage, LlmClient};
 use memory::{
     build_memory_block, forget_memories_by_query, forget_memory_by_id, initialize_schema,
@@ -66,13 +65,12 @@ use soul_guard::{
 };
 use std::collections::HashMap;
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use whatsapp::should_enable_whatsapp;
 
-static UI_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../ui");
 const MAX_INBOUND_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MEMORY_RETRIEVAL_LIMIT: usize = 10;
 const MEMORY_PROMPT_BUDGET_CHARS: usize = 3200;
@@ -187,8 +185,6 @@ async fn run_server(
         )
         .route("/api/gateway/status", get(gateway_status_handler))
         .route("/webhooks/{channel}", post(webhook_handler))
-        .route("/ui", get(ui_index_handler))
-        .route("/ui/{*path}", get(ui_asset_handler))
         .with_state(state.clone());
     let protected_legacy_routes = Router::new()
         .route("/api/soul-guard/pending", get(soul_guard_pending_handler))
@@ -520,7 +516,7 @@ struct AppState {
     guest_allow_browser: bool,
     soul_guard_db_path: Arc<PathBuf>,
     security_db_path: Arc<PathBuf>,
-    farm_registry: Arc<FarmRegistry>,
+    farm_registry: Arc<RwLock<FarmRegistry>>,
     farm_tasks: TaskLedger,
     farm_artifacts: farm::ArtifactStore,
     control_plane_authorizer: Arc<security::ControlPlaneAuthorizer>,
@@ -553,7 +549,7 @@ impl AppState {
                 )));
             }
         }
-        let farm_registry = Arc::new(farm_registry);
+        let farm_registry = Arc::new(RwLock::new(farm_registry));
         let credential_broker = oauth::CredentialBroker::open(&config.credentials.store)
             .map_err(|err| IronclawError::new(format!("credential broker init failed: {err}")))?;
         let mcp_gateway = Arc::new(
@@ -709,6 +705,34 @@ impl AppState {
 
     fn idle_timeout_duration(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.host_config.idle_timeout_minutes.saturating_mul(60))
+    }
+
+    pub(crate) fn farm(&self) -> std::sync::RwLockReadGuard<'_, FarmRegistry> {
+        self.farm_registry
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn replace_farm(&self, registry: FarmRegistry) {
+        *self
+            .farm_registry
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = registry;
+    }
+
+    pub(crate) fn persist_farm(&self, manifests: &[farm::AgentManifest]) -> Result<(), String> {
+        if !self.host_config.farm.enabled {
+            return Err("agent farm is disabled in host config".into());
+        }
+        let snapshot = self.farm().clone();
+        let reloaded = FarmRegistry::persist_and_reload(
+            &self.host_config.farm.manifests_dir,
+            &snapshot,
+            manifests,
+        )
+        .map_err(|err| err.to_string())?;
+        self.replace_farm(reloaded);
+        Ok(())
     }
 
     fn issue_ws_ticket(
@@ -2155,19 +2179,6 @@ async fn dispatch_farm_task(state: &AppState, task: &FarmTask) -> Result<(), Iro
     result
 }
 
-async fn ui_index_handler() -> Response {
-    ui_file_response("index.html")
-}
-
-async fn ui_asset_handler(Path(path): Path<String>) -> Response {
-    let path = if path.is_empty() {
-        "index.html"
-    } else {
-        path.as_str()
-    };
-    ui_file_response(path)
-}
-
 #[derive(Deserialize)]
 struct SoulGuardDecisionRequest {
     id: i64,
@@ -2548,22 +2559,6 @@ fn enforce_rate_limit(
     )))
 }
 
-fn ui_file_response(path: &str) -> Response {
-    match UI_DIR.get_file(path) {
-        Some(file) => {
-            let mime = mime_guess::from_path(path).first_or_octet_stream();
-            let mut response = Response::new(file.contents().into());
-            response.headers_mut().insert(
-                "content-type",
-                HeaderValue::from_str(mime.as_ref())
-                    .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
-            );
-            response
-        }
-        None => (StatusCode::NOT_FOUND, "not found").into_response(),
-    }
-}
-
 fn guest_config_path() -> PathBuf {
     std::env::var("IROWCLAW_CONFIG")
         .map(PathBuf::from)
@@ -2813,12 +2808,9 @@ async fn host_plan_tool_response(
     let request = decode_host_plan_request(raw_request);
     if request.observations.is_empty() {
         if allow_direct_a2a_shortcut {
-            if let Some(plan) = deterministic_a2a_plan(
-                &state.farm_registry,
-                user_id,
-                &request.user_text,
-                allowed_tools,
-            ) {
+            if let Some(plan) =
+                deterministic_a2a_plan(&state.farm(), user_id, &request.user_text, allowed_tools)
+            {
                 return tool_plan_to_json(&plan);
             }
         }
@@ -3462,7 +3454,7 @@ async fn create_delegated_task(
     let allowed =
         owner_delegation_capability_allowed(state, requester, &input.assignee, &input.skill)
             || state
-                .farm_registry
+                .farm()
                 .capabilities_for(requester)
                 .map_err(|err| err.to_string())?
                 .into_iter()
@@ -3483,15 +3475,17 @@ async fn create_delegated_task(
     }
     let depth = parent.delegation_depth.saturating_add(1);
     let requester_record = state
-        .farm_registry
+        .farm()
         .get(requester)
+        .cloned()
         .ok_or_else(|| format!("unknown requester: {requester}"))?;
     if depth > requester_record.manifest.a2a.max_delegation_depth {
         return Err("delegation depth limit exceeded".to_string());
     }
     let assignee_record = state
-        .farm_registry
+        .farm()
         .get(&input.assignee)
+        .cloned()
         .ok_or_else(|| format!("unknown assignee: {}", input.assignee))?;
     let active_tasks = state
         .farm_tasks
@@ -3631,9 +3625,9 @@ fn personal_mcp_prompt_context(state: &AppState, agent_id: &str) -> String {
         return String::new();
     }
     let farm_manifest = state
-        .farm_registry
+        .farm()
         .get(agent_id)
-        .map(|record| &record.manifest);
+        .map(|record| record.manifest.clone());
     let mut lines = vec![
         "Personal assistant MCP policy (authoritative, host enforced):".to_string(),
         "Personal MCP routes (call with mcp_call):".to_string(),
@@ -3642,7 +3636,7 @@ fn personal_mcp_prompt_context(state: &AppState, agent_id: &str) -> String {
     for server in grants {
         // The gateway gives a farm manifest route precedence over a same-id
         // personal route, so do not advertise a shadowed personal route.
-        let shadowed_by_farm = farm_manifest.is_some_and(|manifest| {
+        let shadowed_by_farm = farm_manifest.as_ref().is_some_and(|manifest| {
             manifest
                 .mcp
                 .iter()
@@ -3784,8 +3778,11 @@ fn owner_followups_prompt_context(state: &AppState, agent_id: &str) -> String {
 }
 
 fn agent_prompt_context(state: &AppState, agent_id: &str) -> String {
+    // Build the organization section first so the farm read guard is released
+    // before the other sections take their own snapshot of the registry.
+    let organization = agent_organization_context(&state.farm(), agent_id);
     [
-        agent_organization_context(&state.farm_registry, agent_id),
+        organization,
         chief_of_staff_prompt_context(state, agent_id),
         personal_mcp_prompt_context(state, agent_id),
         owner_followups_prompt_context(state, agent_id),
@@ -4041,7 +4038,7 @@ fn create_channel_farm_task(
         .map_err(|err| IronclawError::new(format!("invalid task capability: {err}")))?;
     let allowed = owner_delegation_capability_allowed(state, requester, assignee, skill)
         || state
-            .farm_registry
+            .farm()
             .capabilities_for(requester)
             .map_err(|err| IronclawError::new(err.to_string()))?
             .into_iter()
@@ -4052,8 +4049,9 @@ fn create_channel_farm_task(
         )));
     }
     let assignee_record = state
-        .farm_registry
+        .farm()
         .get(assignee)
+        .cloned()
         .ok_or_else(|| IronclawError::new(format!("unknown assignee: {assignee}")))?;
     let active_tasks = state
         .farm_tasks
@@ -4279,7 +4277,7 @@ fn owner_delegation_capability_allowed(
     skill: &str,
 ) -> bool {
     owner_subagents_allowed(&state.host_config, requester)
-        && state.farm_registry.get(assignee).is_some_and(|record| {
+        && state.farm().get(assignee).is_some_and(|record| {
             record
                 .manifest
                 .skills
@@ -4324,7 +4322,8 @@ fn allowed_tools_for_agent(state: &AppState, agent_id: &str) -> Vec<String> {
         state.guest_allow_browser,
     );
     let owner_subagents = owner_subagents_allowed(&state.host_config, agent_id);
-    let Some(record) = state.farm_registry.get(agent_id) else {
+    let record = state.farm().get(agent_id).cloned();
+    let Some(record) = record else {
         if state.mcp_gateway.has_personal_grants(agent_id) {
             tools.push("mcp_call".to_string());
         }
@@ -4369,10 +4368,10 @@ fn tool_specs_for_agent(
     allowed_tools: &[String],
 ) -> Vec<tools::ToolSpec> {
     let manifest = state
-        .farm_registry
+        .farm()
         .get(agent_id)
-        .map(|record| &record.manifest);
-    tool_specs(allowed_tools, manifest)
+        .map(|record| record.manifest.clone());
+    tool_specs(allowed_tools, manifest.as_ref())
 }
 
 fn tool_specs(
@@ -4394,7 +4393,7 @@ fn tool_specs(
 
 fn agent_manifest_toml_for(state: &AppState, agent_id: &str) -> String {
     state
-        .farm_registry
+        .farm()
         .get(agent_id)
         .and_then(|record| toml::to_string(&record.manifest).ok())
         .unwrap_or_default()
@@ -4955,7 +4954,7 @@ mod tests {
 
     #[test]
     fn owner_subagent_delegation_is_limited_to_registered_published_skills() {
-        let (_directory, mut state) = personal_assistant_test_state_with(|config| {
+        let (_directory, state) = personal_assistant_test_state_with(|config| {
             config.permissions.owner_subagents_enabled = true;
         });
         let worker = farm::AgentManifest::from_toml(
@@ -4970,7 +4969,7 @@ description = "Research a topic"
 "#,
         )
         .expect("worker manifest");
-        state.farm_registry = std::sync::Arc::new(
+        state.replace_farm(
             farm::FarmRegistry::from_manifests(vec![worker]).expect("worker registry"),
         );
 
