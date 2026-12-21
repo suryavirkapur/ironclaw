@@ -1219,7 +1219,7 @@ const MAX_PLANNER_OBSERVATION_CHARS: usize = 12_000;
 
 enum ToolStep {
     Result { ok: bool, output: String },
-    Reply(Option<MessageEnvelope>),
+    Reply(Box<Option<MessageEnvelope>>),
 }
 
 #[derive(Serialize)]
@@ -1323,7 +1323,7 @@ async fn run_guest_tools_turn<T: Transport>(
             )
             .await
             {
-                ToolStep::Reply(envelope) => return Ok(envelope),
+                ToolStep::Reply(envelope) => return Ok(*envelope),
                 ToolStep::Result { ok, output } => observations.push(ToolObservation {
                     iteration,
                     tool,
@@ -1481,7 +1481,7 @@ async fn execute_single_guest_tool<T: Transport>(
     )
     .await
     {
-        ToolStep::Reply(envelope) => Ok(envelope),
+        ToolStep::Reply(envelope) => Ok(*envelope),
         ToolStep::Result { ok, output } => build_user_reply(
             source,
             cap_token,
@@ -1507,7 +1507,7 @@ async fn execute_guest_tool<T: Transport>(
     let result = match tool {
         "publish_artifact" => {
             return match build_artifact_reply(source, cap_token, runtime, input) {
-                Ok(envelope) => ToolStep::Reply(envelope),
+                Ok(envelope) => ToolStep::Reply(Box::new(envelope)),
                 Err(err) => ToolStep::Result {
                     ok: false,
                     output: err.to_string(),

@@ -65,10 +65,7 @@ impl StdioTransport {
 
 fn load_guest_config_for_logging(config_path: &std::path::Path) -> GuestConfig {
     match std::fs::read_to_string(config_path) {
-        Ok(contents) => match toml::from_str::<GuestConfig>(&contents) {
-            Ok(config) => config,
-            Err(_) => GuestConfig::default(),
-        },
+        Ok(contents) => toml::from_str::<GuestConfig>(&contents).unwrap_or_default(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => GuestConfig::default(),
         Err(_) => GuestConfig::default(),
     }

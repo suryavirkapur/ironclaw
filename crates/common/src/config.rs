@@ -1096,7 +1096,7 @@ impl Default for HostCredentialsConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct HostGatewayConfig {
     #[serde(default)]
     pub pairing: HostGatewayPairingConfig,
@@ -1126,15 +1126,7 @@ impl Default for HostGatewayPairingConfig {
     }
 }
 
-impl Default for HostGatewayConfig {
-    fn default() -> Self {
-        Self {
-            pairing: HostGatewayPairingConfig::default(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct HostSecurityConfig {
     #[serde(default)]
     pub allowed_channels: Vec<String>,
@@ -1179,20 +1171,12 @@ pub enum HostControlPlaneRole {
     Viewer,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct HostNetworkConfig {
     /// Domains allowed for network access from generated code.
     /// Empty list means all domains are allowed.
     #[serde(default)]
     pub allowed_domains: Vec<String>,
-}
-
-impl Default for HostNetworkConfig {
-    fn default() -> Self {
-        Self {
-            allowed_domains: Vec::new(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1219,18 +1203,6 @@ impl Default for HostRateLimitConfig {
             requests_per_minute: default_requests_per_minute(),
             requests_per_hour: default_requests_per_hour(),
             cost_per_day_cap: 0,
-        }
-    }
-}
-
-impl Default for HostSecurityConfig {
-    fn default() -> Self {
-        Self {
-            allowed_channels: Vec::new(),
-            webhook_secret: String::new(),
-            rate_limit: HostRateLimitConfig::default(),
-            network: HostNetworkConfig::default(),
-            control_plane: HostControlPlaneConfig::default(),
         }
     }
 }
@@ -1278,20 +1250,12 @@ impl Default for GuestExecutionConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
 pub struct GuestNetworkConfig {
     /// Domains allowed for network access from generated code.
     /// Empty list means all domains are allowed.
     #[serde(default)]
     pub allowed_domains: Vec<String>,
-}
-
-impl Default for GuestNetworkConfig {
-    fn default() -> Self {
-        Self {
-            allowed_domains: Vec::new(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

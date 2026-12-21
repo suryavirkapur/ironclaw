@@ -1,4 +1,4 @@
-use crate::IronclawError;
+use crate::state::IronclawError;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

@@ -616,8 +616,10 @@ mod tests {
             "there".into(),
         ])
         .expect("parse");
-        let mut expected_options = ConnectionOptions::default();
-        expected_options.user_id = "alice smith".into();
+        let expected_options = ConnectionOptions {
+            user_id: "alice smith".into(),
+            ..ConnectionOptions::default()
+        };
         assert_eq!(
             parsed,
             Command::Ask(expected_options, "hello there".into(), None)

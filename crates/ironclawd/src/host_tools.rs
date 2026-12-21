@@ -38,25 +38,6 @@ impl HostToolPolicy {
     }
 }
 
-#[allow(dead_code)]
-pub async fn run_host_tool(
-    allowed_tools: &[String],
-    allowed_domains: &[String],
-    user_id: &str,
-    tool: &str,
-    input: &str,
-) -> Result<String, String> {
-    run_host_tool_with_policy(
-        allowed_tools,
-        allowed_domains,
-        user_id,
-        tool,
-        input,
-        &HostToolPolicy::sandboxed_default(),
-    )
-    .await
-}
-
 pub async fn run_host_tool_with_policy(
     allowed_tools: &[String],
     allowed_domains: &[String],
@@ -285,11 +266,6 @@ async fn run_bash(cwd: &Path, cmd: &str, policy: &HostToolPolicy) -> Result<Stri
 const NETWORK_COMMAND_PATTERNS: &[&str] = &["curl ", "wget ", "ssh ", "scp ", "nc ", "netcat"];
 const RESTRICTED_COMMAND_PATTERNS: &[&str] = &["rm ", "sudo"];
 
-#[allow(dead_code)]
-fn blocked_bash_pattern(cmd: &str) -> Option<&'static str> {
-    blocked_bash_pattern_for_policy(cmd, false)
-}
-
 fn blocked_bash_pattern_for_policy(
     cmd: &str,
     allow_network_commands: bool,
@@ -307,11 +283,6 @@ fn blocked_bash_pattern_for_policy(
         .find(|pattern| lower.contains(pattern))
 }
 
-#[allow(dead_code)]
-async fn file_read(root: &Path, path: &str) -> Result<String, String> {
-    file_read_with_policy(root, path, &HostToolPolicy::sandboxed_default()).await
-}
-
 async fn file_read_with_policy(
     root: &Path,
     path: &str,
@@ -321,11 +292,6 @@ async fn file_read_with_policy(
     tokio::fs::read_to_string(&full)
         .await
         .map_err(|e| format!("read failed: {e}"))
-}
-
-#[allow(dead_code)]
-async fn file_write(root: &Path, input: &str) -> Result<String, String> {
-    file_write_with_policy(root, input, &HostToolPolicy::sandboxed_default()).await
 }
 
 async fn file_write_with_policy(
@@ -653,10 +619,22 @@ fn weather_code_description(code: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        blocked_bash_pattern, blocked_bash_pattern_for_policy, domain_is_allowed, file_read,
-        file_read_with_policy, file_write, file_write_with_policy, format_weather_response,
-        requested_weather_cities, run_bash, HostToolPolicy,
+        blocked_bash_pattern_for_policy, domain_is_allowed, file_read_with_policy,
+        file_write_with_policy, format_weather_response, requested_weather_cities, run_bash,
+        HostToolPolicy,
     };
+
+    fn blocked_bash_pattern(cmd: &str) -> Option<&'static str> {
+        blocked_bash_pattern_for_policy(cmd, false)
+    }
+
+    async fn file_read(root: &std::path::Path, path: &str) -> Result<String, String> {
+        file_read_with_policy(root, path, &HostToolPolicy::sandboxed_default()).await
+    }
+
+    async fn file_write(root: &std::path::Path, input: &str) -> Result<String, String> {
+        file_write_with_policy(root, input, &HostToolPolicy::sandboxed_default()).await
+    }
 
     fn temp_root(name: &str) -> std::path::PathBuf {
         let stamp = std::time::SystemTime::now()

@@ -4,7 +4,7 @@ use common::config::HostConfig;
 
 pub(crate) fn validate_assistant_config(config: &HostConfig) -> Result<(), String> {
     config.assistant.validate_personalization()?;
-    let resolved_agent = crate::personal_assistant_agent(config);
+    let resolved_agent = crate::state::personal_assistant_agent(config);
     if resolved_agent.starts_with("whatsapp-contact-") {
         return Err(
             "resolved assistant agent must not use the reserved whatsapp-contact-* identity namespace"

@@ -40,7 +40,7 @@ pub enum ConfirmationConsume {
     UntrustedSource,
     WrongCode,
     Expired,
-    Ready(PendingMcpAction),
+    Ready(Box<PendingMcpAction>),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -190,7 +190,7 @@ impl PendingActionStore {
         let action = actions.remove(index);
         self.write_actions(&actions)?;
         state.actions = actions;
-        Ok(ConfirmationConsume::Ready(action))
+        Ok(ConfirmationConsume::Ready(Box::new(action)))
     }
 
     #[cfg(test)]
@@ -306,7 +306,7 @@ mod tests {
                 2_000,
             )
             .expect("consume");
-        assert_eq!(result, ConfirmationConsume::Ready(action.clone()));
+        assert_eq!(result, ConfirmationConsume::Ready(Box::new(action.clone())));
         assert_eq!(store.pending_count(), 0);
         let replay = store
             .consume(

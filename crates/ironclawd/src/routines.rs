@@ -1,6 +1,6 @@
 use crate::assistant::{owner_timezone, parse_owner_iso_time, render_owner_now};
 use crate::private_store::{read_private_json, write_private_json};
-use crate::AppState;
+use crate::state::AppState;
 use chrono::{offset::LocalResult, DateTime, Datelike, Duration, Offset, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use common::config::HostConfig;
@@ -806,8 +806,8 @@ pub(crate) async fn run_routine_tick(state: &AppState) -> Result<usize, String> 
 }
 
 async fn execute_claimed_routine(state: &AppState, claim: &ClaimedRoutine) -> Result<(), String> {
-    let owner = crate::personal_assistant_agent(&state.host_config).to_string();
-    let allowed_tools = crate::allowed_tools_for_agent(state, &owner);
+    let owner = crate::state::personal_assistant_agent(&state.host_config).to_string();
+    let allowed_tools = crate::host_runtime::allowed_tools_for_agent(state, &owner);
     let scheduled_local = render_owner_now(&state.host_config, claim.scheduled_at_ms)
         .unwrap_or_else(|_| "unknown local time".to_string());
     let late_guidance = if claim.late {
@@ -821,7 +821,14 @@ async fn execute_claimed_routine(state: &AppState, claim: &ClaimedRoutine) -> Re
     );
     let result = match tokio::time::timeout(
         ROUTINE_TURN_TIMEOUT,
-        crate::run_host_turn(state, &owner, &allowed_tools, &routine_prompt, None, None),
+        crate::host_planner::run_host_turn(
+            state,
+            &owner,
+            &allowed_tools,
+            &routine_prompt,
+            None,
+            None,
+        ),
     )
     .await
     {
@@ -1231,6 +1238,173 @@ mod tests {
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+    }
+}
+
+#[cfg(test)]
+mod main_tests {
+    use crate::state::AppState;
+
+    #[tokio::test]
+    async fn routines_pause_when_owner_assistant_configuration_is_removed() {
+        std::env::set_var("OPENAI_API_KEY", "test-only-api-key");
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut config =
+            common::config::HostConfig::default_for_local(directory.path().join("users"));
+        config.execution_mode = common::config::HostExecutionMode::HostOnly;
+        config.credentials.store = directory.path().join("credentials").join("oauth.json");
+        config.assistant.agent = Some("owner".to_string());
+        config.assistant.timezone = "UTC".to_string();
+        let state = AppState::new(config.clone()).expect("assistant app state");
+        let now = crate::routines::now_ms_i64().expect("now");
+        let due = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now - 120_000)
+            .expect("due timestamp")
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        state
+            .routine_store
+            .create_user_routine(
+                &config,
+                "paused-routine",
+                &format!("at {due}"),
+                "Do not run",
+                "Paused routine",
+                now,
+            )
+            .expect("create routine");
+
+        config.assistant.agent = None;
+        assert!(!config.assistant.owner_features_configured());
+        let paused_state = AppState::new(config).expect("unconfigured app state");
+        // AppState opens the same durable routine file. With owner features no
+        // longer configured, the scheduler leaves the due routine unclaimed.
+        assert_eq!(
+            crate::routines::run_routine_tick(&paused_state)
+                .await
+                .expect("paused tick"),
+            0
+        );
+        let routine = paused_state
+            .routine_store
+            .list()
+            .expect("routine list")
+            .into_iter()
+            .find(|routine| routine.id == "paused-routine")
+            .expect("routine");
+        assert_eq!(routine.status, "active");
+        assert!(routine.next_run_at_ms.is_some());
+        assert!(paused_state
+            .owner_notifications
+            .pending()
+            .expect("pending")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduled_routine_executes_owner_turn_and_queues_proactive_output() {
+        use axum::{extract::State as AxumState, routing::post, Json, Router};
+
+        async fn chat_completion(
+            AxumState(requests): AxumState<
+                std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+            >,
+            Json(payload): Json<serde_json::Value>,
+        ) -> Json<serde_json::Value> {
+            requests.lock().unwrap().push(payload);
+            Json(serde_json::json!({
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "test-model",
+                "system_fingerprint": null,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Routine briefing output"},
+                    "logprobs": null,
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 1, "total_tokens": 2}
+            }))
+        }
+
+        std::env::set_var("OPENAI_API_KEY", "test-only-api-key");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let router = Router::new()
+            .route("/v1/chat/completions", post(chat_completion))
+            .with_state(requests.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock llm");
+        let address = listener.local_addr().expect("mock llm address");
+        tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("mock llm server");
+        });
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut config =
+            common::config::HostConfig::default_for_local(directory.path().join("users"));
+        config.execution_mode = common::config::HostExecutionMode::HostOnly;
+        config.credentials.store = directory.path().join("credentials").join("oauth.json");
+        config.llm.model = "test-model".to_string();
+        config.llm.base_url = format!("http://{address}/v1");
+        config.llm.api = common::config::HostLlmApi::ChatCompletions;
+        config.assistant.agent = Some("owner".to_string());
+        config.assistant.timezone = "UTC".to_string();
+        let state = AppState::new(config.clone()).expect("assistant app state");
+
+        let now = crate::routines::now_ms_i64().expect("now");
+        let due = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now - 120_000)
+            .expect("due timestamp")
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        state
+            .routine_store
+            .create_user_routine(
+                &config,
+                "test-brief",
+                &format!("at {due}"),
+                "Produce a short test briefing.",
+                "Test brief",
+                now,
+            )
+            .expect("create routine");
+
+        let completed = crate::routines::run_routine_tick(&state)
+            .await
+            .expect("routine tick");
+        assert_eq!(completed, 1);
+
+        let pending = state.owner_notifications.pending().expect("notifications");
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].text.contains("Routine briefing output"));
+        assert_eq!(pending[0].source, "routine:test-brief");
+        let routine = state
+            .routine_store
+            .list()
+            .expect("routine list")
+            .into_iter()
+            .find(|routine| routine.id == "test-brief")
+            .expect("test routine");
+        assert_eq!(routine.status, "completed");
+        assert_eq!(routine.next_run_at_ms, None);
+
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 1, "expected exactly one planning request");
+        let body = captured[0].to_string();
+        assert!(
+            body.contains("Owner Chief of Staff persona"),
+            "routine request did not carry owner persona: {body}"
+        );
+        assert!(
+            body.contains("scheduled owner routine autonomously"),
+            "routine request did not carry autonomous routine instructions: {body}"
+        );
+        assert!(
+            body.contains("late catch-up"),
+            "late routine request did not carry catch-up guidance: {body}"
         );
     }
 }

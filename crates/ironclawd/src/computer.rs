@@ -80,7 +80,7 @@ impl Geometry {
     }
 
     /// Map a screenshot coordinate to a clamped screen coordinate.
-    fn to_screen(&self, x: f64, y: f64) -> (u32, u32) {
+    fn to_screen(self, x: f64, y: f64) -> (u32, u32) {
         let clamp = |value: f64, limit: u32| -> u32 {
             let value = (value / self.scale).round();
             value.clamp(0.0, f64::from(limit.saturating_sub(1))) as u32

@@ -1,9 +1,10 @@
 use super::{Channel, IncomingMessage, ReplyReference};
+use crate::state::IronclawError;
+use crate::storage::MAX_INBOUND_FILE_BYTES;
 use crate::whatsapp::{
     markdown_to_whatsapp, send_whatsapp_artifact, send_whatsapp_message_with_reply,
     send_whatsapp_reaction, send_whatsapp_typing, start_whatsapp_bot, IncomingWhatsAppMessage,
 };
-use crate::{IronclawError, MAX_INBOUND_FILE_BYTES};
 use common::config::HostWhatsAppConfig;
 use common::proto::ironclaw::Artifact;
 use std::path::Path as StdPath;
@@ -55,7 +56,7 @@ impl WhatsAppChannel {
         let keys = [self.client.pn(), self.client.lid()]
             .into_iter()
             .flatten()
-            .map(|jid| crate::whatsapp_user_key(&jid.to_string()))
+            .map(|jid| crate::state::whatsapp_user_key(&jid.to_string()))
             .filter(|key| !key.is_empty())
             .collect::<Vec<_>>();
         if keys.is_empty() {
@@ -72,7 +73,7 @@ impl WhatsAppChannel {
     fn is_self_chat(&self, conversation_id: &str) -> bool {
         self.own_user_keys
             .lock()
-            .map(|keys| crate::whatsapp_is_self_chat(conversation_id, &keys))
+            .map(|keys| crate::state::whatsapp_is_self_chat(conversation_id, &keys))
             .unwrap_or(false)
     }
 }
@@ -202,7 +203,7 @@ impl Channel for WhatsAppChannel {
         "whatsapp.transcript.json"
     }
 
-    fn initial_user_id(&self, state: &crate::AppState, conversation_id: &str) -> String {
+    fn initial_user_id(&self, state: &crate::state::AppState, conversation_id: &str) -> String {
         // The owner's self-chat gets the personal assistant; allowlisted contacts
         // and groups get their own identity once personal MCP grants exist.
         let is_owner_chat = self.is_self_chat(conversation_id)
@@ -211,16 +212,16 @@ impl Channel for WhatsAppChannel {
                 .lock()
                 .map(|owners| owners.contains(conversation_id))
                 .unwrap_or(false);
-        crate::whatsapp_channel_agent(&state.host_config, conversation_id, is_owner_chat)
+        crate::state::whatsapp_channel_agent(&state.host_config, conversation_id, is_owner_chat)
     }
 
     fn session_id(&self, conversation_id: &str, user_id: &str) -> String {
         format!("{}-{}", whatsapp_jid_session_id(conversation_id), user_id)
     }
 
-    async fn seed_conversation_ids(&self, state: &crate::AppState) -> Vec<String> {
+    async fn seed_conversation_ids(&self, state: &crate::state::AppState) -> Vec<String> {
         self.refresh_own_user_keys().await;
-        let user_id = crate::whatsapp_default_agent(&state.host_config);
+        let user_id = crate::state::whatsapp_default_agent(&state.host_config);
         let own_pn = self.client.pn();
         let own_lid = self.client.lid();
         let mut conversations =
@@ -321,7 +322,7 @@ fn reaction_target(
     own_user_keys: &[String],
 ) -> ReactionTarget {
     let author = reply.sender_id.trim();
-    let author_key = crate::whatsapp_user_key(author);
+    let author_key = crate::state::whatsapp_user_key(author);
     let is_from_me = !author_key.is_empty() && own_user_keys.contains(&author_key);
     let is_group = conversation_id
         .parse::<Jid>()

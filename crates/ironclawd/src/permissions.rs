@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use common::config::{HostConfig, HostWhatsAppRole};
 
 use crate::host_tools::HostToolPolicy;
-use crate::whatsapp_default_agent;
+use crate::state::whatsapp_default_agent;
 
 /// Resolve the configured trust role for a WhatsApp conversation.
 ///

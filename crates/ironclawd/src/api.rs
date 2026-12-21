@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
-use utoipa::{IntoParams, OpenApi, ToSchema};
+#[cfg(test)]
+use utoipa::OpenApi;
+use utoipa::{IntoParams, ToSchema};
 
-use crate::AppState;
+use crate::state::AppState;
 
 /// openapi doc aggregator
 #[derive(OpenApi)]
@@ -81,6 +83,7 @@ use crate::AppState;
         )
     ),
 )]
+#[cfg(test)]
 pub struct ApiDoc;
 
 /// build the complete router, including generated OpenAPI JSON for tests and clients
@@ -261,7 +264,7 @@ pub(crate) async fn control_plane_auth(
     if state.host_config.security.control_plane.enabled {
         let rate_limit_identity = format!("organization:{}", principal.organization_id);
         if let Err(error) =
-            crate::enforce_rate_limit(&state, &rate_limit_identity, "control-plane", 0)
+            crate::gateway::enforce_rate_limit(&state, &rate_limit_identity, "control-plane", 0)
         {
             let response = api_auth_error(StatusCode::TOO_MANY_REQUESTS, &error.to_string());
             audit_control_plane(
@@ -324,7 +327,7 @@ fn audit_control_plane(
     decision: &str,
     status_code: u16,
 ) {
-    let result = crate::open_security_db(state).and_then(|connection| {
+    let result = crate::storage::open_security_db(state).and_then(|connection| {
         security::append_audit_event(
             &connection,
             &security::AuditEvent {
@@ -339,7 +342,7 @@ fn audit_control_plane(
                 status_code,
             },
         )
-        .map_err(crate::IronclawError::new)
+        .map_err(crate::state::IronclawError::new)
     });
     if let Err(error) = result {
         tracing::error!(request_id, "control-plane audit failed: {error}");
@@ -907,7 +910,7 @@ async fn farm_task_create(
         .farm_tasks
         .insert(task.clone())
         .map_err(internal_farm_error)?;
-    crate::spawn_farm_task_dispatch(state.clone(), task.clone());
+    crate::vm::spawn_farm_task_dispatch(state.clone(), task.clone());
     Ok((StatusCode::CREATED, Json(task)))
 }
 
@@ -1779,7 +1782,7 @@ mod api_test {
             .unwrap();
         assert_eq!(viewer_write.status(), StatusCode::FORBIDDEN);
 
-        let audit_count: i64 = crate::open_security_db(&state)
+        let audit_count: i64 = crate::storage::open_security_db(&state)
             .unwrap()
             .query_row("select count(*) from control_plane_audit", [], |row| {
                 row.get(0)
