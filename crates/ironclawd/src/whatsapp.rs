@@ -975,8 +975,9 @@ fn extension_for_mime(mime_type: &str) -> &'static str {
 /// Default behavior is intentionally narrow because the bot runs as a linked
 /// device on a personal account: the owner's self-chat and allowlisted direct
 /// messages only. Groups are ignored unless their exact group JID appears in
-/// `whatsapp.groups`; when `require_mention` is enabled, group messages must
-/// mention the linked account or reply to one of its messages.
+/// `whatsapp.groups`. In `mention` mode group messages must mention the
+/// linked account or reply to one of its messages; `smart` (the default) and
+/// `all` admit every message so the assistant keeps the conversation context.
 pub fn admit_message(
     config: &HostWhatsAppConfig,
     msg: &wa::Message,
@@ -1972,6 +1973,7 @@ mod tests {
         );
         let config = HostWhatsAppConfig {
             groups: vec!["120363000000000000@g.us".to_string()],
+            group_replies: Some(common::config::WhatsAppGroupReplies::Mention),
             ..Default::default()
         };
         assert_eq!(
@@ -2021,6 +2023,7 @@ mod tests {
         );
         let config = HostWhatsAppConfig {
             groups: vec!["120363000000000000@g.us".to_string()],
+            group_replies: Some(common::config::WhatsAppGroupReplies::Mention),
             ..Default::default()
         };
         let lid_mention = mention_message("123456789012345@lid");
@@ -2057,6 +2060,7 @@ mod tests {
         );
         let config = HostWhatsAppConfig {
             groups: vec!["120363000000000000@g.us".to_string()],
+            group_replies: Some(common::config::WhatsAppGroupReplies::Mention),
             ..Default::default()
         };
         let image_mention = proto!(wa::Message {
@@ -2096,7 +2100,7 @@ mod tests {
     fn allowlisted_group_never_admits_bot_echoes() {
         let config = HostWhatsAppConfig {
             groups: vec!["120363000000000000@g.us".to_string()],
-            require_mention: false,
+            require_mention: Some(false),
             ..Default::default()
         };
         let msg = wa::Message::text("bot echo");
@@ -2123,7 +2127,7 @@ mod tests {
         );
         let config = HostWhatsAppConfig {
             groups: vec!["120363000000000000@g.us".to_string()],
-            require_mention: false,
+            require_mention: Some(false),
             ..Default::default()
         };
         assert_eq!(
@@ -2143,7 +2147,7 @@ mod tests {
         msg.push_name = "Alice".into();
         let config = HostWhatsAppConfig {
             groups: vec!["120363000000000000@g.us".to_string()],
-            require_mention: true,
+            require_mention: Some(true),
             group_replies: Some(common::config::WhatsAppGroupReplies::Smart),
             ..Default::default()
         };

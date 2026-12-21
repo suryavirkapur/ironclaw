@@ -342,11 +342,12 @@ pub enum WhatsAppGroupReplies {
 
 impl HostWhatsAppConfig {
     pub fn effective_group_replies(&self) -> WhatsAppGroupReplies {
-        self.group_replies.unwrap_or(if self.require_mention {
-            WhatsAppGroupReplies::Mention
-        } else {
-            WhatsAppGroupReplies::All
-        })
+        match (self.group_replies, self.require_mention) {
+            (Some(mode), _) => mode,
+            (None, Some(true)) => WhatsAppGroupReplies::Mention,
+            (None, Some(false)) => WhatsAppGroupReplies::All,
+            (None, None) => WhatsAppGroupReplies::Smart,
+        }
     }
 }
 
@@ -394,12 +395,12 @@ pub struct HostWhatsAppConfig {
     /// Group JIDs (or bare group ids) the linked account may answer in.
     #[serde(default)]
     pub groups: Vec<String>,
-    /// In allowlisted groups, answer only when the linked account is mentioned
-    /// or when the incoming message replies to one of its messages.
-    #[serde(default = "default_whatsapp_require_mention")]
-    pub require_mention: bool,
-    /// How the assistant takes part in allowlisted groups. Unset keeps the
-    /// `require_mention` behaviour (`mention` when true, `all` when false).
+    /// Legacy switch: `true` behaves like `group_replies = "mention"`,
+    /// `false` like `"all"`. Ignored when `group_replies` is set.
+    #[serde(default)]
+    pub require_mention: Option<bool>,
+    /// How the assistant takes part in allowlisted groups. Defaults to
+    /// `smart` unless the legacy `require_mention` is set.
     #[serde(default)]
     pub group_replies: Option<WhatsAppGroupReplies>,
     /// Maximum inbound or outbound media payload accepted by the WhatsApp channel.
@@ -457,10 +458,6 @@ fn default_whatsapp_self_chat() -> bool {
     true
 }
 
-fn default_whatsapp_require_mention() -> bool {
-    true
-}
-
 fn default_whatsapp_max_media_bytes() -> u64 {
     8 * 1024 * 1024
 }
@@ -503,7 +500,7 @@ impl Default for HostWhatsAppConfig {
             owner_numbers: vec![],
             burst_window_ms: default_whatsapp_burst_window_ms(),
             groups: vec![],
-            require_mention: default_whatsapp_require_mention(),
+            require_mention: None,
             group_replies: None,
             max_media_bytes: default_whatsapp_max_media_bytes(),
             transcription: HostWhatsAppTranscriptionConfig::default(),
@@ -1462,7 +1459,22 @@ mod tests {
         assert!(config.whatsapp.enabled);
         assert!(config.whatsapp.self_chat_enabled);
         assert!(config.whatsapp.groups.is_empty());
-        assert!(config.whatsapp.require_mention);
+        assert_eq!(
+            config.whatsapp.effective_group_replies(),
+            WhatsAppGroupReplies::Smart
+        );
+        let legacy = HostWhatsAppConfig {
+            require_mention: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            legacy.effective_group_replies(),
+            WhatsAppGroupReplies::Mention
+        );
+        assert_eq!(
+            HostWhatsAppConfig::default().effective_group_replies(),
+            WhatsAppGroupReplies::Smart
+        );
         assert_eq!(config.whatsapp.max_media_bytes, 8 * 1024 * 1024);
         assert!(config.whatsapp.transcription.base_url.is_empty());
         assert_eq!(config.whatsapp.transcription.model, "whisper-1");

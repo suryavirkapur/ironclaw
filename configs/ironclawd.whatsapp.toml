@@ -57,12 +57,14 @@ auth_method = "md5"
 qr_timeout_ms = 600000
 self_chat_enabled = true
 allowlist = []
-# Optional group JIDs such as "120363000000000000@g.us". With the default
-# require_mention, the bot answers in those groups only when it is mentioned
-# or when a message replies to one of the bot's messages. Messages admitted from a
-# group are acted on with the linked owner's agent privileges, so only allow trusted groups.
+# Optional group JIDs such as "120363000000000000@g.us". Group messages are
+# handled with the group's role (see default_group_role), so only allow trusted groups.
 groups = []
-require_mention = true
+# How the bot takes part in those groups:
+#   "smart"   (default) reads everything, replies when addressed or genuinely useful
+#   "mention" replies only when mentioned or when someone replies to the bot
+#   "all"     replies to every message
+group_replies = "smart"
 # Maximum WhatsApp media payload in bytes (default 8 MiB). Lower values reject
 # larger inbound and outbound media. Guest-side file analysis also has an 8 MiB ceiling.
 max_media_bytes = 8388608
