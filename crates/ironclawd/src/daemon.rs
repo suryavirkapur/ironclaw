@@ -299,7 +299,7 @@ pub fn stop_daemon(pid_file: &Path) -> Result<(), IronclawError> {
         // Wait for the old process to exit so a quick restart never runs two
         // daemons on the same WhatsApp session or ports.
         let deadline = std::time::Instant::now() + STOP_TIMEOUT;
-        while kill(pid, None).is_ok() {
+        while kill(pid, None).is_ok() && !is_zombie(pid.as_raw()) {
             if std::time::Instant::now() >= deadline {
                 return Err(IronclawError::new(format!(
                     "daemon {pid} did not exit within {}s after SIGTERM",
@@ -342,6 +342,18 @@ impl Drop for PidFileGuard {
 }
 
 const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// An exited process whose parent has not reaped it yet still answers
+/// `kill(pid, 0)`; treat it as gone. Linux only; elsewhere assume alive.
+fn is_zombie(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.rsplit_once(')')
+                .map(|(_, rest)| rest.trim_start().starts_with('Z'))
+        })
+        .unwrap_or(false)
+}
 
 /// Remove the pid file only while it still names `pid`. A daemon that is slow
 /// to exit must not delete the pid file of the daemon that replaced it.
