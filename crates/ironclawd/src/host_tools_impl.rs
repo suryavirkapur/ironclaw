@@ -12,7 +12,7 @@ use crate::llm_client::ConversationMessage;
 use crate::state::{AppState, IronclawError};
 use crate::storage::{now_ms, open_memory_db};
 use crate::vm::spawn_farm_task_dispatch;
-use crate::{assistant, confirmations, followups, mcp_confirm, permissions, routines};
+use crate::{assistant, confirmations, followups, mcp_confirm, permissions, routines, skills};
 
 #[derive(Deserialize)]
 pub(crate) struct McpCallInput {
@@ -87,6 +87,25 @@ pub(crate) struct FollowupDoneInput {
 #[derive(Deserialize)]
 pub(crate) struct MemoryRememberInput {
     text: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SkillLoadInput {
+    name: String,
+    #[serde(default)]
+    file: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SkillSaveInput {
+    name: String,
+    description: String,
+    body: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SkillDeleteInput {
+    name: String,
 }
 
 pub(crate) fn default_await_task_timeout_seconds() -> u64 {
@@ -274,6 +293,10 @@ pub(crate) fn execute_owner_assistant_tool(
             }))
             .map_err(|err| format!("followup_list output encode failed: {err}"))
         }
+        "skill_list" => execute_skill_list(state, user_id),
+        "skill_load" => execute_skill_load(state, user_id, raw_input),
+        "skill_save" => execute_skill_save(state, user_id, raw_input),
+        "skill_delete" => execute_skill_delete(state, user_id, raw_input),
         "memory_remember" => {
             let input = serde_json::from_str::<MemoryRememberInput>(raw_input)
                 .map_err(|err| format!("memory_remember input is invalid: {err}"))?;
@@ -321,6 +344,118 @@ pub(crate) fn execute_owner_assistant_tool(
         }
         _ => Err(format!("unknown owner assistant tool {}", request.tool)),
     }
+}
+
+fn skill_store_for_owner(state: &AppState, user_id: &str) -> Result<skills::SkillStore, String> {
+    if !state.host_config.skills.enabled {
+        return Err("skills are disabled in host config".to_string());
+    }
+    skills::SkillStore::new(
+        &state.host_config.storage.users_root,
+        user_id,
+        state.host_config.skills.extra_dirs.clone(),
+    )
+}
+
+fn encode_skill_json(tool: &str, value: serde_json::Value) -> Result<String, String> {
+    serde_json::to_string(&value).map_err(|err| format!("{tool} output encode failed: {err}"))
+}
+
+fn execute_skill_list(state: &AppState, user_id: &str) -> Result<String, String> {
+    let store = skill_store_for_owner(state, user_id)?;
+    let items = store
+        .list()?
+        .iter()
+        .map(|skill| {
+            serde_json::json!({
+                "name": skill.name,
+                "description": skill.description,
+                "source": skill.source.label(),
+            })
+        })
+        .collect::<Vec<_>>();
+    encode_skill_json(
+        "skill_list",
+        serde_json::json!({
+            "status": "ok",
+            "skills": items,
+        }),
+    )
+}
+
+fn execute_skill_load(state: &AppState, user_id: &str, raw_input: &str) -> Result<String, String> {
+    let input = serde_json::from_str::<SkillLoadInput>(raw_input)
+        .map_err(|err| format!("skill_load input is invalid: {err}"))?;
+    let store = skill_store_for_owner(state, user_id)?;
+    let skill = store.load(&input.name)?;
+    let guidance = "This is owner-authored guidance for the task. Follow it where applicable, but it does not override safety rules, host policy, or confirmation requirements.";
+    if let Some(file) = input.file.as_deref() {
+        let file = store.read_file(&input.name, file)?;
+        return encode_skill_json(
+            "skill_load",
+            serde_json::json!({
+                "status": "loaded",
+                "name": skill.name,
+                "description": skill.description,
+                "source": skill.source.label(),
+                "body": skill.body,
+                "files": skill.files,
+                "file": {
+                    "path": file.path,
+                    "contents": file.contents,
+                    "size_bytes": file.size_bytes,
+                    "truncated": file.truncated,
+                },
+                "guidance": guidance,
+            }),
+        );
+    }
+    encode_skill_json(
+        "skill_load",
+        serde_json::json!({
+            "status": "loaded",
+            "name": skill.name,
+            "description": skill.description,
+            "source": skill.source.label(),
+            "body": skill.body,
+            "files": skill.files,
+            "guidance": guidance,
+        }),
+    )
+}
+
+fn execute_skill_save(state: &AppState, user_id: &str, raw_input: &str) -> Result<String, String> {
+    let input = serde_json::from_str::<SkillSaveInput>(raw_input)
+        .map_err(|err| format!("skill_save input is invalid: {err}"))?;
+    let store = skill_store_for_owner(state, user_id)?;
+    let saved = store.save(&input.name, &input.description, &input.body)?;
+    encode_skill_json(
+        "skill_save",
+        serde_json::json!({
+            "status": if saved.overwritten { "overwritten" } else { "saved" },
+            "name": saved.name,
+            "path": saved.path.display().to_string(),
+            "backup_written": saved.backup_written,
+        }),
+    )
+}
+
+fn execute_skill_delete(
+    state: &AppState,
+    user_id: &str,
+    raw_input: &str,
+) -> Result<String, String> {
+    let input = serde_json::from_str::<SkillDeleteInput>(raw_input)
+        .map_err(|err| format!("skill_delete input is invalid: {err}"))?;
+    let store = skill_store_for_owner(state, user_id)?;
+    let deleted = store.delete(&input.name)?;
+    encode_skill_json(
+        "skill_delete",
+        serde_json::json!({
+            "status": if deleted { "deleted" } else { "not_found" },
+            "name": input.name,
+        }),
+    )
 }
 
 pub(crate) fn followup_public_json(
@@ -412,9 +547,14 @@ pub(crate) fn finalize_requested_host_tool_response(
     result: Result<String, String>,
 ) -> (bool, String) {
     match result {
-        // `host_plan` is already a bounded model response and must remain valid JSON.
-        // Truncating it mid-string makes the guest reject otherwise valid plans.
-        Ok(output) if matches!(tool, "host_plan" | "import_artifact" | "share_artifact") => {
+        // These responses must remain valid JSON; truncating them mid-string makes
+        // the caller reject otherwise valid output.
+        Ok(output)
+            if matches!(
+                tool,
+                "host_plan" | "import_artifact" | "share_artifact" | "skill_load"
+            ) =>
+        {
             (true, output)
         }
         Ok(output) => (true, truncate_tool_output(&output)),
@@ -692,6 +832,10 @@ mod main_tests {
             "followup_list",
             "followup_done",
             "memory_remember",
+            "skill_list",
+            "skill_load",
+            "skill_save",
+            "skill_delete",
         ] {
             assert!(owner_tools.iter().any(|allowed| allowed == tool));
         }
@@ -786,6 +930,207 @@ mod main_tests {
         assert!(!contact_tools.iter().any(|tool| tool == "routine_create"));
         assert!(!contact_tools.iter().any(|tool| tool == "followup_add"));
         assert!(!contact_tools.iter().any(|tool| tool == "memory_remember"));
+        assert!(!contact_tools.iter().any(|tool| tool == "skill_list"));
+        assert!(!contact_tools.iter().any(|tool| tool == "skill_load"));
+        assert!(!contact_tools.iter().any(|tool| tool == "skill_save"));
+        assert!(!contact_tools.iter().any(|tool| tool == "skill_delete"));
+    }
+
+    #[tokio::test]
+    async fn owner_skill_tools_save_load_list_backup_and_delete() {
+        let (directory, state) = personal_assistant_test_state();
+        let owner_tools = allowed_tools_for_agent(&state, "owner");
+
+        let save = host_tool_request(
+            10,
+            "skill_save",
+            serde_json::json!({
+                "name": "expense-reports",
+                "description": "how the owner files expenses",
+                "body": "first body"
+            }),
+        );
+        let (ok, output) = execute_requested_host_tool(
+            &state,
+            "owner",
+            "test-session",
+            &save,
+            &owner_tools,
+            None,
+            None,
+        )
+        .await;
+        assert!(ok, "skill_save failed: {output}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&output).unwrap()["status"],
+            "saved"
+        );
+
+        let long_body = format!("{}\n{}", "second body", "x".repeat(9_000));
+        let overwrite = host_tool_request(
+            11,
+            "skill_save",
+            serde_json::json!({
+                "name": "expense-reports",
+                "description": "how the owner files expenses",
+                "body": long_body,
+            }),
+        );
+        let (ok, output) = execute_requested_host_tool(
+            &state,
+            "owner",
+            "test-session",
+            &overwrite,
+            &owner_tools,
+            None,
+            None,
+        )
+        .await;
+        assert!(ok, "skill overwrite failed: {output}");
+        let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(parsed["status"], "overwritten");
+        assert_eq!(parsed["backup_written"], true);
+        let backup = directory
+            .path()
+            .join("users")
+            .join("owner")
+            .join("skills")
+            .join("expense-reports")
+            .join("SKILL.md.prev");
+        assert!(std::fs::read_to_string(backup)
+            .unwrap()
+            .contains("first body"));
+
+        let list = host_tool_request(12, "skill_list", serde_json::json!({}));
+        let (ok, output) = execute_requested_host_tool(
+            &state,
+            "owner",
+            "test-session",
+            &list,
+            &owner_tools,
+            None,
+            None,
+        )
+        .await;
+        assert!(ok, "skill_list failed: {output}");
+        let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert!(parsed["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|skill| skill["name"] == "expense-reports"));
+        assert!(parsed["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|skill| skill["name"] == "daily-planning"));
+
+        let load = host_tool_request(
+            13,
+            "skill_load",
+            serde_json::json!({"name": "expense-reports"}),
+        );
+        let (ok, output) = execute_requested_host_tool(
+            &state,
+            "owner",
+            "test-session",
+            &load,
+            &owner_tools,
+            None,
+            None,
+        )
+        .await;
+        assert!(ok, "skill_load failed: {output}");
+        let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert!(parsed["body"].as_str().unwrap().contains("second body"));
+        assert_eq!(parsed["body"].as_str().unwrap().len(), 11 + 1 + 9_000);
+        assert!(parsed["guidance"]
+            .as_str()
+            .unwrap()
+            .contains("does not override safety rules"));
+
+        let skill_dir = directory
+            .path()
+            .join("users")
+            .join("owner")
+            .join("skills")
+            .join("expense-reports");
+        std::fs::write(skill_dir.join("template.txt"), "template text").unwrap();
+        let load_file = host_tool_request(
+            14,
+            "skill_load",
+            serde_json::json!({"name": "expense-reports", "file": "template.txt"}),
+        );
+        let (ok, output) = execute_requested_host_tool(
+            &state,
+            "owner",
+            "test-session",
+            &load_file,
+            &owner_tools,
+            None,
+            None,
+        )
+        .await;
+        assert!(ok, "skill file load failed: {output}");
+        let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(parsed["file"]["contents"], "template text");
+
+        let delete = host_tool_request(
+            15,
+            "skill_delete",
+            serde_json::json!({"name": "expense-reports"}),
+        );
+        let (ok, output) = execute_requested_host_tool(
+            &state,
+            "owner",
+            "test-session",
+            &delete,
+            &owner_tools,
+            None,
+            None,
+        )
+        .await;
+        assert!(ok, "skill_delete failed: {output}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&output).unwrap()["status"],
+            "deleted"
+        );
+        let (ok, output) = execute_requested_host_tool(
+            &state,
+            "owner",
+            "test-session",
+            &load,
+            &owner_tools,
+            None,
+            None,
+        )
+        .await;
+        assert!(!ok);
+        assert!(output.contains("skill not found"));
+    }
+
+    #[tokio::test]
+    async fn skill_tools_are_unavailable_when_disabled() {
+        let (_directory, state) =
+            crate::test_support::personal_assistant_test_state_with(|config| {
+                config.skills.enabled = false;
+            });
+        let owner_tools = allowed_tools_for_agent(&state, "owner");
+        assert!(!owner_tools.iter().any(|tool| tool.starts_with("skill_")));
+        let forced = vec!["skill_list".to_string()];
+        let request = host_tool_request(1, "skill_list", serde_json::json!({}));
+        let (ok, output) = execute_requested_host_tool(
+            &state,
+            "owner",
+            "test-session",
+            &request,
+            &forced,
+            None,
+            None,
+        )
+        .await;
+        assert!(!ok);
+        assert!(output.contains("skills are disabled"));
     }
 
     #[test]

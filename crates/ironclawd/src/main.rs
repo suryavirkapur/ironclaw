@@ -22,6 +22,7 @@ mod owner_notifications;
 mod permissions;
 mod private_store;
 mod routines;
+mod skills;
 mod soul_guard;
 mod startup;
 mod state;

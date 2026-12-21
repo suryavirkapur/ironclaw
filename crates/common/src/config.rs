@@ -41,6 +41,8 @@ pub struct HostConfig {
     pub computer: HostComputerConfig,
     #[serde(default)]
     pub memory: HostMemoryConfig,
+    #[serde(default)]
+    pub skills: HostSkillsConfig,
 }
 
 /// Desktop the `computer` tool drives. Unset fields fall back to the
@@ -130,6 +132,23 @@ impl Default for HostPermissionsConfig {
 
 fn default_owner_command_timeout_seconds() -> u64 {
     120
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HostSkillsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub extra_dirs: Vec<PathBuf>,
+}
+
+impl Default for HostSkillsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            extra_dirs: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -562,6 +581,12 @@ impl HostConfig {
         }
         self.farm.manifests_dir = resolve_against_root(&self.farm.manifests_dir, root);
         self.credentials.store = resolve_against_root(&self.credentials.store, root);
+        self.skills.extra_dirs = self
+            .skills
+            .extra_dirs
+            .iter()
+            .map(|path| resolve_against_root(path, root))
+            .collect();
         let session_dir = PathBuf::from(&self.whatsapp.session_dir);
         self.whatsapp.session_dir = resolve_against_root(&session_dir, root)
             .to_string_lossy()
@@ -608,6 +633,7 @@ impl HostConfig {
             permissions: HostPermissionsConfig::default(),
             computer: HostComputerConfig::default(),
             memory: HostMemoryConfig::default(),
+            skills: HostSkillsConfig::default(),
         }
     }
 }
@@ -1558,6 +1584,34 @@ mod tests {
         assert!(config.permissions.owner_extra_write_dirs.is_empty());
         assert!(!config.permissions.owner_subagents_enabled);
         assert!(!config.permissions.non_owner_allow_bash);
+        assert!(config.skills.enabled);
+        assert!(config.skills.extra_dirs.is_empty());
+    }
+
+    #[test]
+    fn skills_config_deserializes_and_resolves_extra_dirs() {
+        let mut config = HostConfig::default_for_local(PathBuf::from("/tmp/ironclaw-test-users"));
+        assert!(config.skills.enabled);
+        assert!(config.skills.extra_dirs.is_empty());
+        config.skills = toml::from_str(
+            r#"
+enabled = true
+extra_dirs = ["skills-extra", "/opt/ironclaw-skills"]
+"#,
+        )
+        .expect("skills config");
+        config.resolve_relative_paths(Path::new("/opt/ironclaw-home"));
+        assert_eq!(
+            config.skills.extra_dirs,
+            vec![
+                PathBuf::from("/opt/ironclaw-home/skills-extra"),
+                PathBuf::from("/opt/ironclaw-skills")
+            ]
+        );
+
+        config.skills = toml::from_str("enabled = false").expect("disabled skills config");
+        assert!(!config.skills.enabled);
+        assert!(config.skills.extra_dirs.is_empty());
     }
 
     #[test]

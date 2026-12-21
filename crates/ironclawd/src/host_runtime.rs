@@ -275,6 +275,7 @@ pub(crate) fn add_owner_assistant_tools(state: &AppState, agent_id: &str, tools:
         tools.extend(
             tools::OWNER_ASSISTANT_TOOL_NAMES
                 .iter()
+                .filter(|tool| !tool.starts_with("skill_") || state.host_config.skills.enabled)
                 .map(|tool| (*tool).to_string()),
         );
     }
