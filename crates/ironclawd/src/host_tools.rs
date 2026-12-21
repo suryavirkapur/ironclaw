@@ -216,7 +216,7 @@ pub fn truncate_tool_output(output: &str) -> String {
     truncated
 }
 
-fn host_workspace_root(user_id: &str) -> Result<PathBuf, String> {
+pub(crate) fn host_workspace_root(user_id: &str) -> Result<PathBuf, String> {
     // Keep host tool I/O away from secrets. This is a per-user sandbox directory on the host.
     let root = PathBuf::from("data")
         .join("users")

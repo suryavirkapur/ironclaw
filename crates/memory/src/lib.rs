@@ -709,6 +709,49 @@ pub fn list_pinned_memories(
     Ok(out)
 }
 
+/// The standing profile: pinned memories plus the most important ones, newest
+/// first within each importance level. These ride along on every turn so the
+/// assistant knows who it works for even when the message shares no keywords
+/// with them.
+pub fn list_core_memories(
+    conn: &Connection,
+    user_id: &str,
+    min_importance: i64,
+    limit: usize,
+) -> Result<Vec<MemoryRow>, MemoryError> {
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT id, created_ms, updated_ms, importance, pinned, kind, text, tags
+            FROM memories
+            WHERE user_id = ?1 AND disabled = 0 AND (pinned = 1 OR importance >= ?2)
+            ORDER BY pinned DESC, importance DESC, updated_ms DESC
+            LIMIT ?3
+            "#,
+        )
+        .map_err(|err| MemoryError::new(format!("core memories prepare failed: {err}")))?;
+    let mut rows = stmt
+        .query(params![user_id, min_importance, limit as i64])
+        .map_err(|err| MemoryError::new(format!("core memories query failed: {err}")))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| MemoryError::new(format!("core memories row read failed: {err}")))?
+    {
+        out.push(MemoryRow {
+            id: row.get(0).map_err(map_row_err("id"))?,
+            created_ms: row.get::<_, i64>(1).map_err(map_row_err("created_ms"))? as u64,
+            updated_ms: row.get::<_, i64>(2).map_err(map_row_err("updated_ms"))? as u64,
+            importance: row.get(3).map_err(map_row_err("importance"))?,
+            pinned: row.get::<_, i64>(4).map_err(map_row_err("pinned"))? == 1,
+            kind: row.get(5).map_err(map_row_err("kind"))?,
+            text: row.get(6).map_err(map_row_err("text"))?,
+            tags_json: row.get(7).map_err(map_row_err("tags"))?,
+        });
+    }
+    Ok(out)
+}
+
 pub fn forget_memory_by_id(conn: &Connection, user_id: &str, id: i64) -> Result<bool, MemoryError> {
     let changed = conn
         .execute(

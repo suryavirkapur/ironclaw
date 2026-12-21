@@ -85,6 +85,7 @@ pub(crate) async fn run_server(
     let shutdown_server_rx = shutdown_rx.clone();
     let _routine_scheduler_task =
         routines::spawn_routine_scheduler(state.clone(), shutdown_rx.clone());
+    let _heartbeat_task = crate::heartbeat::spawn_heartbeat(state.clone(), shutdown_rx.clone());
     let soul_guard_state = state.clone();
     let soul_guard_shutdown = shutdown_rx.clone();
     tokio::spawn(async move {

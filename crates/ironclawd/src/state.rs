@@ -42,6 +42,8 @@ pub(crate) struct AppState {
     pub(crate) farm_agent_locks:
         Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub(crate) whatsapp_cloud: Option<whatsapp_cloud::WhatsAppCloudRuntime>,
+    /// When the owner last wrote on any channel; check-ins wait while they chat.
+    pub(crate) owner_last_seen_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl AppState {
@@ -214,6 +216,7 @@ impl AppState {
             owner_notifications,
             farm_agent_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             whatsapp_cloud,
+            owner_last_seen_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 

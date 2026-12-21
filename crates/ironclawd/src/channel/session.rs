@@ -105,7 +105,22 @@ pub(crate) struct ChannelTranscriptMessage {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct ChannelTranscript {
     pub messages: Vec<ChannelTranscriptMessage>,
+    /// Rolling summary of everything that has scrolled out of `messages`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// Messages that scrolled out of the window and are not yet folded into
+    /// `summary`. Bounded so a failing summarizer cannot grow it forever.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overflow: Vec<ChannelTranscriptMessage>,
+    /// Messages appended since long-term memory was last extracted.
+    #[serde(default)]
+    pub unextracted: usize,
 }
+
+/// Overflow messages folded into the summary per summarizer call.
+pub(crate) const CHANNEL_TRANSCRIPT_SUMMARY_BATCH: usize = 20;
+/// Cap on messages waiting to be summarized.
+pub(crate) const CHANNEL_TRANSCRIPT_OVERFLOW_MAX: usize = 200;
 
 impl ChannelTranscript {
     pub fn push(&mut self, role: &str, text: &str, timestamp_ms: u64) {
@@ -114,29 +129,50 @@ impl ChannelTranscript {
             text: text.to_string(),
             timestamp_ms,
         });
+        self.unextracted = self.unextracted.saturating_add(1);
         let max_messages = CHANNEL_TRANSCRIPT_MAX_TURNS.saturating_mul(2);
         if self.messages.len() > max_messages {
             let trim = self.messages.len().saturating_sub(max_messages);
-            self.messages.drain(0..trim);
+            self.overflow.extend(self.messages.drain(0..trim));
+            if self.overflow.len() > CHANNEL_TRANSCRIPT_OVERFLOW_MAX {
+                let excess = self.overflow.len() - CHANNEL_TRANSCRIPT_OVERFLOW_MAX;
+                self.overflow.drain(0..excess);
+            }
         }
     }
 
     pub fn prompt_history(&self) -> Vec<ConversationMessage> {
-        self.messages
-            .iter()
-            .map(|message| ConversationMessage {
-                role: message.role.clone(),
-                text: message.text.clone(),
-            })
+        let summary = self.summary.trim();
+        let earlier = (!summary.is_empty()).then(|| ConversationMessage {
+            role: "user".to_string(),
+            text: format!(
+                "[Context, not a new message] Summary of the earlier part of this chat:\n{summary}"
+            ),
+        });
+        // Overflow waits for the next summary batch; keep its tail visible so
+        // nothing vanishes in between.
+        let pending_start = self
+            .overflow
+            .len()
+            .saturating_sub(CHANNEL_TRANSCRIPT_SUMMARY_BATCH);
+        earlier
+            .into_iter()
+            .chain(
+                self.overflow[pending_start..]
+                    .iter()
+                    .chain(self.messages.iter())
+                    .map(|message| ConversationMessage {
+                        role: message.role.clone(),
+                        text: message.text.clone(),
+                    }),
+            )
             .collect()
     }
 
-    pub fn user_messages(&self) -> Vec<String> {
-        self.messages
-            .iter()
-            .filter(|message| message.role == "user")
-            .map(|message| message.text.clone())
-            .collect()
+    /// Messages not yet mined for long-term memory, oldest first.
+    pub fn unextracted_messages(&self) -> &[ChannelTranscriptMessage] {
+        let count = self.unextracted.min(self.messages.len());
+        &self.messages[self.messages.len() - count..]
     }
 }
 
@@ -223,6 +259,65 @@ mod tests {
         }
         assert_eq!(transcript.messages.len(), 100);
         assert_eq!(transcript.messages[0].text, "message 20");
+    }
+
+    #[test]
+    fn scrolled_out_messages_wait_for_the_summary_and_stay_visible() {
+        let mut transcript = ChannelTranscript::default();
+        for index in 0..110 {
+            transcript.push("user", &format!("message {index}"), index);
+        }
+        assert_eq!(transcript.overflow.len(), 10);
+        assert_eq!(transcript.overflow[0].text, "message 0");
+        assert_eq!(transcript.unextracted, 110);
+
+        let history = transcript.prompt_history();
+        assert_eq!(history.len(), 110, "pending overflow is still shown");
+        assert_eq!(history[0].text, "message 0");
+
+        transcript.summary = "Planned a trip to Oman.".to_string();
+        transcript.overflow.clear();
+        let history = transcript.prompt_history();
+        assert_eq!(history.len(), 101);
+        assert_eq!(history[0].role, "user");
+        assert!(history[0].text.contains("Planned a trip to Oman."));
+        assert_eq!(history[1].text, "message 10");
+    }
+
+    #[test]
+    fn overflow_is_capped_when_summaries_keep_failing() {
+        let mut transcript = ChannelTranscript::default();
+        for index in 0..400 {
+            transcript.push("user", "x", index);
+        }
+        assert_eq!(transcript.overflow.len(), CHANNEL_TRANSCRIPT_OVERFLOW_MAX);
+        assert_eq!(
+            transcript.prompt_history().len(),
+            100 + CHANNEL_TRANSCRIPT_SUMMARY_BATCH
+        );
+    }
+
+    #[test]
+    fn unextracted_messages_are_the_newest_ones() {
+        let mut transcript = ChannelTranscript::default();
+        for index in 0..5 {
+            transcript.push("user", &format!("m{index}"), index);
+        }
+        transcript.unextracted = 2;
+        let pending = transcript.unextracted_messages();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].text, "m3");
+        transcript.unextracted = 99;
+        assert_eq!(transcript.unextracted_messages().len(), 5);
+    }
+
+    #[test]
+    fn old_transcripts_without_memory_fields_still_load() {
+        let old = r#"{"messages":[{"role":"user","text":"hi","timestamp_ms":1}]}"#;
+        let transcript: ChannelTranscript = serde_json::from_str(old).expect("decode");
+        assert_eq!(transcript.messages.len(), 1);
+        assert!(transcript.summary.is_empty());
+        assert_eq!(transcript.unextracted, 0);
     }
 }
 

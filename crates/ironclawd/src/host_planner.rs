@@ -276,6 +276,16 @@ hunting for buttons; use zoom to read small text. Before anything irreversible o
 explicitly ask for, stop and ask. Do not type passwords or secrets. When done, say what you did.",
         );
     }
+    if config.assistant.heartbeat.enabled
+        && is_owner_assistant_identity(config, agent_id)
+        && tool_specs.iter().any(|spec| spec.name == "file_write")
+    {
+        text.push_str(&format!(
+            " Every {} minutes you run a background check-in from {} in your workspace and message the owner only when something needs them. When the owner asks you to keep an eye on something, or to stop checking something, update that file with file_read and file_write.",
+            config.assistant.heartbeat.interval_minutes,
+            crate::heartbeat::CHECKLIST_FILE,
+        ));
+    }
     if tool_specs.iter().any(|spec| spec.name == "view_image") {
         text.push_str(
             " You can see images: call view_image on a screenshot you saved or on a photo the user \

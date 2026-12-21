@@ -1,9 +1,9 @@
 use rusqlite::Connection;
 
 use super::{
-    chunk_markdown, hybrid_fusion, hybrid_search, initialize_schema, maybe_summarize_session,
-    redact_secrets, reindex_markdown, retrieve_memories, upsert_memory, Chunk, HybridSearchConfig,
-    NewMemory,
+    chunk_markdown, forget_memory_by_id, hybrid_fusion, hybrid_search, initialize_schema,
+    list_core_memories, maybe_summarize_session, redact_secrets, reindex_markdown,
+    retrieve_memories, upsert_memory, Chunk, HybridSearchConfig, NewMemory,
 };
 
 fn cfg() -> HybridSearchConfig {
@@ -201,4 +201,38 @@ fn hyphenated_and_quoted_queries_do_not_break_fts() {
     assert!(found
         .iter()
         .any(|item| item.memory.text.contains("landlord")));
+}
+
+#[test]
+fn core_memories_are_pinned_or_important_and_skip_forgotten_ones() {
+    let conn = Connection::open_in_memory().expect("open memory db");
+    initialize_schema(&conn).expect("init schema");
+    let add = |text: &str, importance: i64, pinned: bool| {
+        upsert_memory(
+            &conn,
+            10,
+            &NewMemory {
+                user_id: "owner".to_string(),
+                importance,
+                pinned,
+                kind: "fact".to_string(),
+                text: text.to_string(),
+                tags_json: "[]".to_string(),
+                source_json: "{}".to_string(),
+            },
+        )
+        .expect("upsert")
+    };
+    add("likes oat milk", 40, false);
+    add("pinned travel rule", 10, true);
+    add("sister is called Maya", 85, false);
+    let gone = add("works at the old company", 90, false);
+    forget_memory_by_id(&conn, "owner", gone).expect("forget");
+
+    let core = list_core_memories(&conn, "owner", 70, 10).expect("core");
+    let texts = core.iter().map(|m| m.text.as_str()).collect::<Vec<_>>();
+    assert_eq!(texts, vec!["pinned travel rule", "sister is called Maya"]);
+    assert!(list_core_memories(&conn, "someone-else", 0, 10)
+        .expect("core")
+        .is_empty());
 }

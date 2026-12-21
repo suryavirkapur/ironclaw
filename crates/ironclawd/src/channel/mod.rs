@@ -15,12 +15,11 @@ use crate::host_tools_impl::{
 use crate::llm_client::ConversationMessage;
 use crate::state::{personal_assistant_agent, AppState, IronclawError, RuntimeExecutionMode};
 use crate::storage::{
-    execute_memory_command, now_ms, open_memory_db, parse_memory_command,
-    validate_inbound_upload_within, MAX_INBOUND_FILE_BYTES,
+    execute_memory_command, now_ms, parse_memory_command, validate_inbound_upload_within,
+    MAX_INBOUND_FILE_BYTES,
 };
 use crate::vm::{handle_guest_job_trigger, send_agent_control};
 use common::proto::ironclaw::{agent_control, message_envelope, MessageEnvelope, UploadedFile};
-use memory::maybe_summarize_session;
 use std::collections::{HashMap, VecDeque};
 use tokio::sync::watch;
 
@@ -334,7 +333,9 @@ where
         if let Err(err) = channel.on_message_received(&incoming).await {
             tracing::debug!("{} receipt/presence update failed: {err}", channel.name());
         }
-        if let Err(err) = handle_incoming_with_typing(&state, &channel, session, &incoming).await {
+        let handled = handle_incoming_with_typing(&state, &channel, session, &incoming).await;
+        crate::memory_upkeep::after_channel_turn(&state, session).await;
+        if let Err(err) = handled {
             tracing::error!("{} message handling failed: {err}", channel.name());
             let user_message = channel.error_message(&err);
             let _ = session.append_assistant_message(&user_message, now_ms().unwrap_or(0));
@@ -661,6 +662,11 @@ async fn handle_channel_text<C: Channel>(
     let history = session.transcript.prompt_history();
     let now = now_ms().unwrap_or(0);
     session.last_user_message_ms = now;
+    if session.user_id == personal_assistant_agent(&state.host_config) {
+        state
+            .owner_last_seen_ms
+            .store(now, std::sync::atomic::Ordering::Relaxed);
+    }
     let message_timestamp = if incoming.timestamp_ms == 0 {
         now
     } else {
@@ -688,10 +694,6 @@ async fn handle_channel_text<C: Channel>(
         .await?;
         session.append_assistant_message(&output, now_ms().unwrap_or(0))?;
         return Ok(());
-    }
-
-    if let Err(err) = summarize_channel_session_memory(state, session) {
-        tracing::warn!("{} memory summarize failed: {err}", channel.name());
     }
 
     if let Some(command) = parse_memory_command(&incoming_user_text(incoming)) {
@@ -1518,23 +1520,6 @@ async fn enforce_channel_idle_timeouts(
             session.guest_sleeping = true;
         }
     }
-    Ok(())
-}
-
-fn summarize_channel_session_memory(
-    state: &AppState,
-    session: &Session,
-) -> Result<(), IronclawError> {
-    let conn = open_memory_db(state, &session.user_id)?;
-    let user_messages = session.transcript.user_messages();
-    let _ = maybe_summarize_session(
-        &conn,
-        &session.user_id,
-        &session.session_id,
-        &user_messages,
-        now_ms()?,
-    )
-    .map_err(|err| IronclawError::new(format!("memory summarize failed: {err}")))?;
     Ok(())
 }
 

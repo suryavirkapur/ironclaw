@@ -1,7 +1,8 @@
 use common::proto::ironclaw::{message_envelope, MessageEnvelope, UploadedFile};
 use memory::{
     build_memory_block, forget_memories_by_query, forget_memory_by_id, initialize_schema,
-    list_pinned_memories, redact_secrets, retrieve_memories, upsert_memory, NewMemory,
+    list_core_memories, list_pinned_memories, redact_secrets, retrieve_memories, upsert_memory,
+    NewMemory,
 };
 use prost::Message as ProstMessage;
 use rusqlite::Connection;
@@ -86,9 +87,45 @@ pub(crate) fn load_memory_block(
 ) -> Result<String, IronclawError> {
     let conn = open_memory_db(state, user_id)?;
     let now = now_ms().unwrap_or(0);
-    let memories = retrieve_memories(&conn, user_id, query, MEMORY_RETRIEVAL_LIMIT, now)
+    let matches = retrieve_memories(&conn, user_id, query, MEMORY_RETRIEVAL_LIMIT, now)
         .map_err(|err| IronclawError::new(format!("memory retrieve failed: {err}")))?;
-    Ok(build_memory_block(&memories, budget_chars))
+    let core = list_core_memories(
+        &conn,
+        user_id,
+        CORE_MEMORY_MIN_IMPORTANCE,
+        CORE_MEMORY_LIMIT,
+    )
+    .map_err(|err| IronclawError::new(format!("core memory load failed: {err}")))?;
+    Ok(build_memory_block(
+        &merge_core_and_matches(core, matches),
+        budget_chars,
+    ))
+}
+
+/// Facts at least this important are always in context, whatever the message.
+const CORE_MEMORY_MIN_IMPORTANCE: i64 = 75;
+const CORE_MEMORY_LIMIT: usize = 12;
+
+fn merge_core_and_matches(
+    core: Vec<memory::MemoryRow>,
+    matches: Vec<memory::RetrievedMemory>,
+) -> Vec<memory::RetrievedMemory> {
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::with_capacity(core.len() + matches.len());
+    for row in core {
+        if seen.insert(row.id) {
+            merged.push(memory::RetrievedMemory {
+                memory: row,
+                score: 1.0,
+            });
+        }
+    }
+    for item in matches {
+        if seen.insert(item.memory.id) {
+            merged.push(item);
+        }
+    }
+    merged
 }
 
 pub(crate) enum MemoryCommand {

@@ -39,6 +39,8 @@ pub struct HostConfig {
     pub permissions: HostPermissionsConfig,
     #[serde(default)]
     pub computer: HostComputerConfig,
+    #[serde(default)]
+    pub memory: HostMemoryConfig,
 }
 
 /// Desktop the `computer` tool drives. Unset fields fall back to the
@@ -605,6 +607,7 @@ impl HostConfig {
             credentials: HostCredentialsConfig::default(),
             permissions: HostPermissionsConfig::default(),
             computer: HostComputerConfig::default(),
+            memory: HostMemoryConfig::default(),
         }
     }
 }
@@ -721,6 +724,84 @@ fn default_evening_wrap_preset() -> HostAssistantRoutinePresetConfig {
     }
 }
 
+/// `[assistant.heartbeat]`: every `interval_minutes` within the active
+/// window the assistant reviews the owner's check-in list (HEARTBEAT.md in its
+/// workspace) and messages the owner only if something needs attention.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HostAssistantHeartbeatConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_heartbeat_interval_minutes")]
+    pub interval_minutes: u64,
+    /// Owner-local `HH:MM` at which check-ins start each day.
+    #[serde(default = "default_heartbeat_active_from")]
+    pub active_from: String,
+    /// Owner-local `HH:MM` after which check-ins stop for the day.
+    #[serde(default = "default_heartbeat_active_until")]
+    pub active_until: String,
+    /// Skip a check-in while the owner is mid-conversation.
+    #[serde(default = "default_heartbeat_skip_if_active_minutes")]
+    pub skip_if_owner_active_minutes: u64,
+}
+
+impl Default for HostAssistantHeartbeatConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_minutes: default_heartbeat_interval_minutes(),
+            active_from: default_heartbeat_active_from(),
+            active_until: default_heartbeat_active_until(),
+            skip_if_owner_active_minutes: default_heartbeat_skip_if_active_minutes(),
+        }
+    }
+}
+
+fn default_heartbeat_interval_minutes() -> u64 {
+    30
+}
+
+fn default_heartbeat_active_from() -> String {
+    "08:00".to_string()
+}
+
+fn default_heartbeat_active_until() -> String {
+    "22:30".to_string()
+}
+
+fn default_heartbeat_skip_if_active_minutes() -> u64 {
+    10
+}
+
+/// `[memory]`: how conversations turn into long-term memory.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HostMemoryConfig {
+    /// After every few owner messages, have the model pull durable facts
+    /// (people, preferences, projects, plans) out of the conversation.
+    #[serde(default = "default_true")]
+    pub auto_extract: bool,
+    /// Owner messages between extraction passes.
+    #[serde(default = "default_memory_extract_every")]
+    pub extract_every_messages: usize,
+    /// Summarize chat history that falls out of the recent-turn window
+    /// instead of dropping it.
+    #[serde(default = "default_true")]
+    pub summarize_old_turns: bool,
+}
+
+impl Default for HostMemoryConfig {
+    fn default() -> Self {
+        Self {
+            auto_extract: true,
+            extract_every_messages: default_memory_extract_every(),
+            summarize_old_turns: true,
+        }
+    }
+}
+
+fn default_memory_extract_every() -> usize {
+    4
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct HostAssistantRoutinesConfig {
     pub morning_brief: HostAssistantRoutinePresetConfig,
@@ -819,6 +900,10 @@ pub struct HostAssistantConfig {
     pub delivery_channel: Option<HostAssistantDeliveryChannel>,
     #[serde(default)]
     pub routines: HostAssistantRoutinesConfig,
+    /// Periodic background check-ins that message the owner only when
+    /// something needs attention.
+    #[serde(default)]
+    pub heartbeat: HostAssistantHeartbeatConfig,
     /// MCP servers available to the personal assistant. TOML uses
     /// `[[assistant.mcp]]` entries.
     #[serde(default)]
@@ -838,6 +923,7 @@ impl Default for HostAssistantConfig {
             instructions: String::new(),
             delivery_channel: None,
             routines: HostAssistantRoutinesConfig::default(),
+            heartbeat: HostAssistantHeartbeatConfig::default(),
             mcp: Vec::new(),
         }
     }

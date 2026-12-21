@@ -1227,6 +1227,7 @@ mod main_tests {
                 text: "hello".to_string(),
                 timestamp_ms: 1,
             }],
+            ..Default::default()
         };
         let save = save_channel_transcript(&path, &transcript);
         assert!(save.is_ok());
