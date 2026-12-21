@@ -54,6 +54,10 @@ store = "credentials/oauth.json"
 
 [assistant]
 
+[skills]
+enabled = true
+extra_dirs = []
+
 [security]
 allowed_channels = ["websocket"]
 
