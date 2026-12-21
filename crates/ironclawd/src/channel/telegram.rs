@@ -432,6 +432,7 @@ async fn telegram_ingress_loop(
                 upload,
                 reply_context: None,
                 reply: None,
+                group_addressed: None,
             })
             .await
             .is_err()

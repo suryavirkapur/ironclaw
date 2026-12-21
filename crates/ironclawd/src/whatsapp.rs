@@ -45,6 +45,15 @@ pub struct IncomingWhatsAppMessage {
     pub from_owner: bool,
     /// Structured details when the inbound message is an emoji reaction.
     pub reaction: Option<WhatsAppReactionInfo>,
+    /// Set for group messages: who wrote it and whether it was aimed at the bot.
+    pub group: Option<WhatsAppGroupTurn>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhatsAppGroupTurn {
+    pub sender_name: String,
+    /// The message mentions the linked account or replies to one of its messages.
+    pub addressed: bool,
 }
 
 /// An inbound emoji reaction to an earlier message in the conversation.
@@ -345,6 +354,29 @@ pub async fn start_whatsapp_bot(
     Ok((client, rx))
 }
 
+fn group_turn(
+    msg: &wa::Message,
+    info: &MessageInfo,
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+) -> Option<WhatsAppGroupTurn> {
+    if !(info.source.is_group || info.source.chat.is_group()) {
+        return None;
+    }
+    let addressed = extract_context_info(msg)
+        .is_some_and(|context| context_mentions_or_replies_to_bot(context, own_pn, own_lid));
+    let name = info.push_name.trim();
+    let sender_name = if name.is_empty() {
+        "a group member".to_string()
+    } else {
+        name.to_string()
+    };
+    Some(WhatsAppGroupTurn {
+        sender_name,
+        addressed,
+    })
+}
+
 async fn handle_incoming_message(
     client: &Client,
     tx: &mpsc::Sender<IncomingWhatsAppMessage>,
@@ -379,6 +411,7 @@ async fn handle_incoming_message(
             quote_text: None,
             from_owner: is_owner_sender(filter_config, info),
             reaction: Some(reaction),
+            group: group_turn(msg, info, own_pn.as_ref(), own_lid.as_ref()),
         };
         if tx.send(incoming).await.is_err() {
             tracing::warn!("whatsapp message channel closed");
@@ -406,11 +439,15 @@ async fn handle_incoming_message(
     if let Err(err) = mark_whatsapp_read(client, info).await {
         tracing::debug!("whatsapp read receipt failed: {err}");
     }
+    let group = group_turn(msg, info, own_pn.as_ref(), own_lid.as_ref());
     // Media download and transcription can take seconds. Start composing at
     // the ingress edge; the shared channel loop refreshes the same state while
     // the agent turn runs, and WhatsApp expires it automatically if ingress fails.
-    if let Err(err) = send_whatsapp_typing(client, &reply_jid, true).await {
-        tracing::debug!("whatsapp initial composing presence failed: {err}");
+    // Group messages not aimed at the assistant get no "typing…".
+    if group.as_ref().is_none_or(|group| group.addressed) {
+        if let Err(err) = send_whatsapp_typing(client, &reply_jid, true).await {
+            tracing::debug!("whatsapp initial composing presence failed: {err}");
+        }
     }
 
     let _media_permit = if media.is_some() {
@@ -474,6 +511,7 @@ async fn handle_incoming_message(
         quote_text,
         from_owner: is_owner_sender(filter_config, info),
         reaction: None,
+        group,
     };
     if tx.send(incoming).await.is_err() {
         tracing::warn!("whatsapp message channel closed");
@@ -966,7 +1004,7 @@ pub fn admit_message(
             );
             return None;
         }
-        if config.require_mention {
+        if config.effective_group_replies() == common::config::WhatsAppGroupReplies::Mention {
             let context = extract_context_info(msg)?;
             if !context_mentions_or_replies_to_bot(context, own_pn, own_lid) {
                 return None;
@@ -2092,6 +2130,58 @@ mod tests {
             admit_message(&config, &text_message("hello"), &msg, Some(&own_pn()), None),
             Some("120363000000000000@g.us".to_string())
         );
+    }
+
+    #[test]
+    fn smart_groups_see_every_message_and_know_when_they_are_addressed() {
+        let mut msg = info(
+            "120363000000000000@g.us",
+            "15551234567@s.whatsapp.net",
+            false,
+            true,
+        );
+        msg.push_name = "Alice".into();
+        let config = HostWhatsAppConfig {
+            groups: vec!["120363000000000000@g.us".to_string()],
+            require_mention: true,
+            group_replies: Some(common::config::WhatsAppGroupReplies::Smart),
+            ..Default::default()
+        };
+        assert_eq!(
+            admit_message(
+                &config,
+                &text_message("lunch?"),
+                &msg,
+                Some(&own_pn()),
+                None
+            ),
+            Some("120363000000000000@g.us".to_string())
+        );
+        let turn = group_turn(&text_message("lunch?"), &msg, Some(&own_pn()), None).expect("group");
+        assert_eq!(turn.sender_name, "Alice");
+        assert!(!turn.addressed);
+
+        let mention_only = HostWhatsAppConfig {
+            group_replies: Some(common::config::WhatsAppGroupReplies::Mention),
+            ..config.clone()
+        };
+        assert_eq!(
+            admit_message(
+                &mention_only,
+                &text_message("lunch?"),
+                &msg,
+                Some(&own_pn()),
+                None
+            ),
+            None
+        );
+        let dm = info(
+            "15551234567@s.whatsapp.net",
+            "15551234567@s.whatsapp.net",
+            false,
+            false,
+        );
+        assert!(group_turn(&text_message("hi"), &dm, Some(&own_pn()), None).is_none());
     }
 
     #[test]

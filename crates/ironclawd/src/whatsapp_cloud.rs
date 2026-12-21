@@ -307,6 +307,7 @@ async fn prepare_message(runtime: &WhatsAppCloudRuntime, message: WhatsAppParsed
             conversation_id: sender_id,
             quoted_text: None,
         }),
+        group_addressed: None,
     };
     if runtime.inner.tx.send(incoming).await.is_err() {
         tracing::warn!("whatsapp cloud channel queue closed; message dropped");
@@ -519,6 +520,10 @@ impl Channel for WhatsAppCloudChannel {
 
     fn max_upload_bytes(&self) -> u64 {
         self.runtime.inner.max_media_bytes
+    }
+
+    fn turn_guidance(&self, _incoming: &IncomingMessage) -> Option<String> {
+        Some(crate::channel::direct_chat_guidance())
     }
 
     async fn recv(&mut self) -> Option<IncomingMessage> {

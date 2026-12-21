@@ -327,6 +327,29 @@ pub enum HostWhatsAppRole {
     Guest,
 }
 
+/// Group participation for the WhatsApp assistant.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WhatsAppGroupReplies {
+    /// Only see and answer messages that mention it or reply to it.
+    Mention,
+    /// See every message for context; answer when addressed or clearly
+    /// useful and otherwise stay silent, like a thoughtful member.
+    Smart,
+    /// See and answer every message.
+    All,
+}
+
+impl HostWhatsAppConfig {
+    pub fn effective_group_replies(&self) -> WhatsAppGroupReplies {
+        self.group_replies.unwrap_or(if self.require_mention {
+            WhatsAppGroupReplies::Mention
+        } else {
+            WhatsAppGroupReplies::All
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HostWhatsAppConfig {
     #[serde(default)]
@@ -375,6 +398,10 @@ pub struct HostWhatsAppConfig {
     /// or when the incoming message replies to one of its messages.
     #[serde(default = "default_whatsapp_require_mention")]
     pub require_mention: bool,
+    /// How the assistant takes part in allowlisted groups. Unset keeps the
+    /// `require_mention` behaviour (`mention` when true, `all` when false).
+    #[serde(default)]
+    pub group_replies: Option<WhatsAppGroupReplies>,
     /// Maximum inbound or outbound media payload accepted by the WhatsApp channel.
     #[serde(default = "default_whatsapp_max_media_bytes")]
     pub max_media_bytes: u64,
@@ -477,6 +504,7 @@ impl Default for HostWhatsAppConfig {
             burst_window_ms: default_whatsapp_burst_window_ms(),
             groups: vec![],
             require_mention: default_whatsapp_require_mention(),
+            group_replies: None,
             max_media_bytes: default_whatsapp_max_media_bytes(),
             transcription: HostWhatsAppTranscriptionConfig::default(),
             phone_number_id: None,

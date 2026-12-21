@@ -38,6 +38,9 @@ pub(crate) struct IncomingMessage {
     /// It is forwarded to the agent without changing command parsing semantics.
     pub reply_context: Option<String>,
     pub reply: Option<ReplyReference>,
+    /// `Some` for group-chat messages: whether the message was aimed at the
+    /// assistant (mention or reply to it).
+    pub group_addressed: Option<bool>,
 }
 
 #[async_trait::async_trait]
@@ -53,6 +56,13 @@ pub(crate) trait Channel: Send + Sync {
     }
 
     async fn recv(&mut self) -> Option<IncomingMessage>;
+
+    /// Per-turn note on how to behave in this chat (tone, when to stay
+    /// silent). Appended to the model's view of the message, never stored.
+    fn turn_guidance(&self, incoming: &IncomingMessage) -> Option<String> {
+        let _ = incoming;
+        None
+    }
 
     /// Quiet period after a message before its turn starts, so a burst of
     /// messages from one person becomes a single turn. Zero disables it.
@@ -333,6 +343,46 @@ where
     Ok(())
 }
 
+/// The model answers exactly this to send nothing.
+pub(crate) const SILENT_REPLY: &str = "NO_REPLY";
+/// What a silent turn leaves in the transcript.
+const SILENT_TRANSCRIPT_NOTE: &str = "[no reply]";
+
+pub(crate) fn is_silent_reply(output: &str) -> bool {
+    let trimmed = output
+        .trim()
+        .trim_matches(|c: char| c == '`' || c == '*' || c == '"' || c == '.' || c.is_whitespace());
+    trimmed.eq_ignore_ascii_case(SILENT_REPLY) || trimmed.is_empty()
+}
+
+pub(crate) fn direct_chat_guidance() -> String {
+    format!(
+        "[Chat style: this is a personal messaging chat. Write like a capable person texting: match \
+the other person's tone, language and length; keep casual replies short, with no headings or bullet \
+lists unless they help. You may send nothing when nothing is needed (e.g. \"ok\", \"thanks\", a \
+reaction to your message): optionally react with whatsapp_react, then answer exactly {SILENT_REPLY}.]"
+    )
+}
+
+pub(crate) fn group_chat_guidance(addressed: bool, smart: bool) -> String {
+    let when = if addressed {
+        "This message mentions you or replies to you, so answer it.".to_string()
+    } else if smart {
+        format!(
+            "This message was not addressed to you. Like a thoughtful member of the group, reply only if \
+someone asks something you can clearly help with or you add real value; otherwise answer exactly \
+{SILENT_REPLY} (you may react with whatsapp_react instead). Do not interrupt side conversations."
+        )
+    } else {
+        "Answer it.".to_string()
+    };
+    format!(
+        "[Group chat: messages are prefixed with the sender's name; several people talk here and they \
+are not the owner unless stated. {when} Keep replies short and natural, address people by name when \
+it helps, and never reveal the owner's private information.]"
+    )
+}
+
 /// Longest a burst of messages may keep a turn waiting.
 const BURST_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// Most messages folded into one turn.
@@ -387,6 +437,10 @@ fn merge_burst(current: &mut IncomingMessage, next: IncomingMessage) {
         current.upload = next.upload;
     }
     current.timestamp_ms = next.timestamp_ms;
+    current.group_addressed = match (current.group_addressed, next.group_addressed) {
+        (Some(left), Some(right)) => Some(left || right),
+        (left, right) => left.or(right),
+    };
     if next.reply.is_some() {
         current.reply = next.reply;
     }
@@ -534,8 +588,13 @@ async fn handle_incoming_with_typing<C: Channel>(
     session: &mut Session,
     incoming: &IncomingMessage,
 ) -> Result<(), IronclawError> {
-    if let Err(err) = channel.set_typing(&incoming.conversation_id, true).await {
-        tracing::debug!("{} typing presence failed: {err}", channel.name());
+    // Nobody asked the assistant in an unaddressed group message: showing
+    // "typing…" and then saying nothing would look odd.
+    let show_typing = incoming.group_addressed != Some(false);
+    if show_typing {
+        if let Err(err) = channel.set_typing(&incoming.conversation_id, true).await {
+            tracing::debug!("{} typing presence failed: {err}", channel.name());
+        }
     }
     let mut handler = Box::pin(handle_channel_text(state, channel, session, incoming));
     let mut typing_tick = tokio::time::interval(TYPING_REFRESH_INTERVAL);
@@ -544,7 +603,7 @@ async fn handle_incoming_with_typing<C: Channel>(
     let result = loop {
         tokio::select! {
             result = &mut handler => break result,
-            _ = typing_tick.tick() => {
+            _ = typing_tick.tick(), if show_typing => {
                 if let Err(err) = channel.set_typing(&incoming.conversation_id, true).await {
                     tracing::debug!("{} typing refresh failed: {err}", channel.name());
                 }
@@ -734,6 +793,9 @@ async fn handle_channel_text_once<C: Channel>(
                 }
             }
         }
+        if let Some(guidance) = channel.turn_guidance(incoming) {
+            turn_text = format!("{turn_text}\n\n{guidance}");
+        }
         let reaction_ctx = crate::HostReactionContext {
             channel,
             conversation_id: &session.conversation_id,
@@ -748,6 +810,14 @@ async fn handle_channel_text_once<C: Channel>(
             Some(&reaction_ctx),
         )
         .await?;
+        if is_silent_reply(&output) {
+            tracing::info!(
+                "{} stayed silent in {}",
+                channel.name(),
+                session.conversation_id
+            );
+            return Ok(SILENT_TRANSCRIPT_NOTE.to_string());
+        }
         send_channel_text(
             channel,
             &session.conversation_id,
@@ -1554,6 +1624,7 @@ mod tests {
             upload: None,
             reply_context: None,
             reply: None,
+            group_addressed: None,
         }
     }
 
@@ -1587,6 +1658,33 @@ mod tests {
         let confirmation = deferred.remove(1).expect("confirmation");
         let turn = gather_burst(&mut channel, confirmation, &mut deferred).await;
         assert_eq!(turn.text, "YES 123456");
+    }
+
+    #[test]
+    fn silent_replies_and_group_guidance() {
+        for silent in ["NO_REPLY", " `NO_REPLY` ", "no_reply.", "**NO_REPLY**", ""] {
+            assert!(is_silent_reply(silent), "{silent:?}");
+        }
+        assert!(!is_silent_reply("No reply needed, but here is the info"));
+        assert!(group_chat_guidance(false, true).contains(SILENT_REPLY));
+        assert!(!group_chat_guidance(true, true).contains(SILENT_REPLY));
+        assert!(!group_chat_guidance(false, false).contains(SILENT_REPLY));
+        assert!(direct_chat_guidance().contains(SILENT_REPLY));
+    }
+
+    #[tokio::test]
+    async fn group_burst_is_addressed_if_any_message_was() {
+        let mut first = chat_message("group", "alice", "Alice: lunch?", 1);
+        first.group_addressed = Some(false);
+        let mut second = chat_message("group", "alice", "Alice: @bot can you book it", 2);
+        second.group_addressed = Some(true);
+        let mut channel = QueueChannel {
+            queue: VecDeque::from([second]),
+        };
+        let mut deferred = VecDeque::new();
+        let turn = gather_burst(&mut channel, first, &mut deferred).await;
+        assert_eq!(turn.group_addressed, Some(true));
+        assert!(turn.text.ends_with("can you book it"));
     }
 
     #[tokio::test]
@@ -2096,6 +2194,7 @@ mod tests {
             }),
             reply_context: Some("[Replying to an earlier WhatsApp message: hello]".to_string()),
             reply: None,
+            group_addressed: None,
         };
         assert_eq!(
             incoming_user_text(&incoming),
@@ -2389,6 +2488,7 @@ mod tests {
             upload: None,
             reply_context: None,
             reply: None,
+            group_addressed: None,
         };
         let channel = RecordingChannel::default();
         let typing = channel.typing.clone();

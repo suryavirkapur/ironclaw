@@ -786,6 +786,48 @@ mod tests {
         assert!(text.contains("4729"), "model answered {text:?}");
     }
 
+    /// `IRONCLAW_LIVE_VISION_MODEL=<model> cargo test -p ironclawd live_group -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn live_group_side_chatter_gets_no_reply() {
+        let model = std::env::var("IRONCLAW_LIVE_VISION_MODEL").expect("model");
+        let client = LlmClient::new(HostLlmConfig {
+            model,
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            api: HostLlmApi::ChatCompletions,
+            vision: true,
+        })
+        .expect("client");
+        let side_chatter = format!(
+            "Bob: haha did you guys see the match last night\n\n{}",
+            crate::channel::group_chat_guidance(false, true)
+        );
+        let ToolPlan::Answer { text } = client
+            .plan_tool_or_answer(&side_chatter, &[], None, None, None)
+            .await
+            .expect("plan")
+        else {
+            panic!("expected answer");
+        };
+        assert!(
+            crate::channel::is_silent_reply(&text),
+            "side chatter got {text:?}"
+        );
+
+        let addressed = format!(
+            "Alice: @assistant what is 17 times 3?\n\n{}",
+            crate::channel::group_chat_guidance(true, true)
+        );
+        let ToolPlan::Answer { text } = client
+            .plan_tool_or_answer(&addressed, &[], None, None, None)
+            .await
+            .expect("plan")
+        else {
+            panic!("expected answer");
+        };
+        assert!(text.contains("51"), "addressed got {text:?}");
+    }
+
     #[test]
     fn image_observations_are_shown_to_the_model_after_their_tool_result() {
         let request = build_native_planning_request(

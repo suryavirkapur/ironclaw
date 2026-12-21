@@ -116,6 +116,17 @@ impl Channel for WhatsAppChannel {
             .min(MAX_INBOUND_FILE_BYTES as u64)
     }
 
+    fn turn_guidance(&self, incoming: &IncomingMessage) -> Option<String> {
+        Some(match incoming.group_addressed {
+            Some(addressed) => crate::channel::group_chat_guidance(
+                addressed,
+                self.config.effective_group_replies()
+                    == common::config::WhatsAppGroupReplies::Smart,
+            ),
+            None => crate::channel::direct_chat_guidance(),
+        })
+    }
+
     fn burst_window(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.config.burst_window_ms)
     }
@@ -273,14 +284,22 @@ fn incoming_channel_message(incoming: IncomingWhatsAppMessage) -> IncomingMessag
         conversation_id: incoming.sender_jid.clone(),
         quoted_text: incoming.quote_text.clone(),
     });
+    let (text, group_addressed) = match incoming.group.as_ref() {
+        Some(group) => (
+            format!("{}: {}", group.sender_name, incoming.text),
+            Some(group.addressed),
+        ),
+        None => (incoming.text, None),
+    };
     IncomingMessage {
         sender_id: incoming.author_jid,
         conversation_id: incoming.sender_jid,
-        text: incoming.text,
+        text,
         timestamp_ms: incoming.timestamp_ms,
         upload: incoming.upload,
         reply_context: inbound_reply_context,
         reply,
+        group_addressed,
     }
 }
 
@@ -603,6 +622,7 @@ mod tests {
             quote_text: None,
             from_owner: false,
             reaction: Some(reaction),
+            group: None,
         };
         let converted = incoming_channel_message(incoming);
         assert_eq!(converted.text, "[Reacted with 👍 to message ABC]");
