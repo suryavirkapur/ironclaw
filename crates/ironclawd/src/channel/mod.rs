@@ -1002,14 +1002,28 @@ fn owner_delivery_conversation<C: Channel + ?Sized>(
         return None;
     }
     let owner = crate::personal_assistant_agent(&state.host_config);
-    let mut conversations = sessions
+    // Deliver where the owner last wrote from (e.g. their personal number
+    // rather than the linked account's own "message yourself" chat). Ties and
+    // never-used chats fall back to a stable conversation-id order.
+    sessions
         .values()
         .filter(|session| session.user_id == owner)
-        .map(|session| session.conversation_id.clone())
-        .collect::<Vec<_>>();
-    conversations.sort();
-    conversations.dedup();
-    conversations.into_iter().next()
+        .map(|session| (owner_last_activity_ms(session), &session.conversation_id))
+        .min_by(|(left_ms, left_id), (right_ms, right_id)| {
+            right_ms.cmp(left_ms).then_with(|| left_id.cmp(right_id))
+        })
+        .map(|(_, conversation_id)| conversation_id.clone())
+}
+
+fn owner_last_activity_ms(session: &Session) -> u64 {
+    let transcript_ms = session
+        .transcript
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .map_or(0, |message| message.timestamp_ms);
+    session.last_user_message_ms.max(transcript_ms)
 }
 
 async fn drain_owner_notifications<C: Channel + ?Sized>(
@@ -1604,6 +1618,35 @@ mod tests {
             directory.join(format!("{user_id}-transcript.json")),
         )
         .expect("session")
+    }
+
+    #[test]
+    fn owner_delivery_prefers_the_chat_the_owner_last_wrote_from() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = owner_delivery_test_state(temp.path(), None);
+        let mut self_chat = owner_session(temp.path(), "owner");
+        self_chat.conversation_id = "111@s.whatsapp.net".to_string();
+        self_chat.transcript.push("user", "old", 1_000);
+        let mut personal = Session::load(
+            "999@lid",
+            "owner",
+            "whatsapp-personal-owner",
+            "owner",
+            temp.path().join("personal-transcript.json"),
+        )
+        .expect("session");
+        personal.last_user_message_ms = 5_000;
+        let mut sessions = HashMap::new();
+        sessions.insert("a".to_string(), self_chat);
+        sessions.insert("b".to_string(), personal);
+        let channel = RecordingChannel {
+            name: "whatsapp",
+            ..Default::default()
+        };
+        assert_eq!(
+            owner_delivery_conversation(&channel, &state, &sessions).as_deref(),
+            Some("999@lid")
+        );
     }
 
     #[tokio::test]
