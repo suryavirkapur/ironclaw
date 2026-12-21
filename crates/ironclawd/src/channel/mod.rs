@@ -12,7 +12,7 @@ use crate::{
     validate_inbound_upload_within, AppState, IronclawError, RuntimeExecutionMode,
 };
 use common::proto::ironclaw::{agent_control, message_envelope, MessageEnvelope, UploadedFile};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use tokio::sync::watch;
 
 const CHANNEL_RETRY_MAX_ATTEMPTS: usize = 2;
@@ -53,6 +53,12 @@ pub(crate) trait Channel: Send + Sync {
     }
 
     async fn recv(&mut self) -> Option<IncomingMessage>;
+
+    /// Quiet period after a message before its turn starts, so a burst of
+    /// messages from one person becomes a single turn. Zero disables it.
+    fn burst_window(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(2500)
+    }
 
     async fn send_text(
         &self,
@@ -212,108 +218,241 @@ where
     let mut background_tick = tokio::time::interval(std::time::Duration::from_millis(500));
     background_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    let mut deferred = VecDeque::<IncomingMessage>::new();
     loop {
-        tokio::select! {
-            maybe_message = channel.recv() => {
-                let Some(incoming) = maybe_message else {
-                    break;
-                };
-                if !channel.is_allowed(&incoming.sender_id) {
-                    tracing::warn!(
-                        "{} message denied from {}",
+        let next = if let Some(message) = deferred.pop_front() {
+            Some(message)
+        } else {
+            tokio::select! {
+                maybe_message = channel.recv() => match maybe_message {
+                    Some(message) => Some(message),
+                    None => break,
+                },
+                _ = background_tick.tick() => {
+                    if let Err(err) = drain_channel_background_events(&channel, &state, &mut sessions).await {
+                        tracing::warn!("{} background event drain failed: {err}", channel.name());
+                    }
+                    if let Err(err) = enforce_channel_idle_timeouts(&state, channel.name(), &mut sessions).await {
+                        tracing::warn!("{} idle timeout check failed: {err}", channel.name());
+                    }
+                    None
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_ok() && *shutdown.borrow() {
+                        tracing::info!("{}: shutdown signal received", channel.name());
+                        break;
+                    }
+                    None
+                }
+            }
+        };
+        let Some(first) = next else {
+            continue;
+        };
+        if !admit_incoming(&channel, &first) {
+            continue;
+        }
+        let incoming = gather_burst(&mut channel, first, &mut deferred).await;
+        if !sessions.contains_key(&incoming.conversation_id) {
+            match load_channel_session(&state, &channel, &incoming.conversation_id) {
+                Ok(session) => {
+                    sessions.insert(incoming.conversation_id.clone(), session);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        "{} session load failed for {}: {err}",
                         channel.name(),
-                        incoming.sender_id
+                        incoming.conversation_id
                     );
                     continue;
                 }
-                if incoming.text.trim().is_empty() && incoming.upload.is_none() {
-                    continue;
-                }
-                if !sessions.contains_key(&incoming.conversation_id) {
-                    match load_channel_session(&state, &channel, &incoming.conversation_id) {
-                        Ok(session) => {
-                            sessions.insert(incoming.conversation_id.clone(), session);
-                        }
-                        Err(err) => {
-                            tracing::error!(
-                                "{} session load failed for {}: {err}",
-                                channel.name(),
-                                incoming.conversation_id
-                            );
-                            continue;
-                        }
-                    }
-                }
-                let Some(session) = sessions.get_mut(&incoming.conversation_id) else {
-                    continue;
-                };
-                if let Some(upload) = incoming.upload.as_ref() {
-                    if let Err(err) = validate_inbound_upload_within(upload, channel.max_upload_bytes()) {
-                        tracing::warn!("{} inbound upload rejected: {err}", channel.name());
-                        let _ = channel
-                            .send_text(&incoming.conversation_id, &err.to_string(), incoming.reply.as_ref())
-                            .await;
-                        continue;
-                    }
-                }
-                let request_cost = incoming
-                    .upload
-                    .as_ref()
-                    .map_or(0, |file| file.data.len() as u64);
-                if let Err(err) = crate::enforce_rate_limit(
-                    &state,
-                    &session.user_id,
-                    channel.name(),
-                    request_cost,
-                ) {
-                    tracing::warn!(
-                        "rate limit hit user_id={} channel={} err={}",
-                        session.user_id,
-                        channel.name(),
-                        err
-                    );
-                    let _ = channel
-                        .send_text(&session.conversation_id, "429 too many requests", incoming.reply.as_ref())
-                        .await;
-                    continue;
-                }
-                tracing::debug!(
-                    "channel route source={} sender={} user_id={} session_id={} event=ingress",
-                    channel.name(),
-                    incoming.sender_id,
-                    session.user_id,
-                    session.session_id
-                );
-                if let Err(err) = channel.on_message_received(&incoming).await {
-                    tracing::debug!("{} receipt/presence update failed: {err}", channel.name());
-                }
-                if let Err(err) = handle_incoming_with_typing(&state, &channel, session, &incoming).await {
-                    tracing::error!("{} message handling failed: {err}", channel.name());
-                    let user_message = channel.error_message(&err);
-                    let _ = session.append_assistant_message(&user_message, now_ms().unwrap_or(0));
-                    let _ = channel
-                        .send_text(&session.conversation_id, &user_message, incoming.reply.as_ref())
-                        .await;
-                }
             }
-            _ = background_tick.tick() => {
-                if let Err(err) = drain_channel_background_events(&channel, &state, &mut sessions).await {
-                    tracing::warn!("{} background event drain failed: {err}", channel.name());
-                }
-                if let Err(err) = enforce_channel_idle_timeouts(&state, channel.name(), &mut sessions).await {
-                    tracing::warn!("{} idle timeout check failed: {err}", channel.name());
-                }
+        }
+        let Some(session) = sessions.get_mut(&incoming.conversation_id) else {
+            continue;
+        };
+        if let Some(upload) = incoming.upload.as_ref() {
+            if let Err(err) = validate_inbound_upload_within(upload, channel.max_upload_bytes()) {
+                tracing::warn!("{} inbound upload rejected: {err}", channel.name());
+                let _ = channel
+                    .send_text(
+                        &incoming.conversation_id,
+                        &err.to_string(),
+                        incoming.reply.as_ref(),
+                    )
+                    .await;
+                continue;
             }
-            changed = shutdown.changed() => {
-                if changed.is_ok() && *shutdown.borrow() {
-                    tracing::info!("{}: shutdown signal received", channel.name());
-                    break;
-                }
-            }
+        }
+        let request_cost = incoming
+            .upload
+            .as_ref()
+            .map_or(0, |file| file.data.len() as u64);
+        if let Err(err) =
+            crate::enforce_rate_limit(&state, &session.user_id, channel.name(), request_cost)
+        {
+            tracing::warn!(
+                "rate limit hit user_id={} channel={} err={}",
+                session.user_id,
+                channel.name(),
+                err
+            );
+            let _ = channel
+                .send_text(
+                    &session.conversation_id,
+                    "429 too many requests",
+                    incoming.reply.as_ref(),
+                )
+                .await;
+            continue;
+        }
+        tracing::debug!(
+            "channel route source={} sender={} user_id={} session_id={} event=ingress",
+            channel.name(),
+            incoming.sender_id,
+            session.user_id,
+            session.session_id
+        );
+        if let Err(err) = channel.on_message_received(&incoming).await {
+            tracing::debug!("{} receipt/presence update failed: {err}", channel.name());
+        }
+        if let Err(err) = handle_incoming_with_typing(&state, &channel, session, &incoming).await {
+            tracing::error!("{} message handling failed: {err}", channel.name());
+            let user_message = channel.error_message(&err);
+            let _ = session.append_assistant_message(&user_message, now_ms().unwrap_or(0));
+            let _ = channel
+                .send_text(
+                    &session.conversation_id,
+                    &user_message,
+                    incoming.reply.as_ref(),
+                )
+                .await;
         }
     }
 
     Ok(())
+}
+
+/// Longest a burst of messages may keep a turn waiting.
+const BURST_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// Most messages folded into one turn.
+const BURST_MAX_MESSAGES: usize = 12;
+
+fn admit_incoming<C: Channel + ?Sized>(channel: &C, incoming: &IncomingMessage) -> bool {
+    if !channel.is_allowed(&incoming.sender_id) {
+        tracing::warn!(
+            "{} message denied from {}",
+            channel.name(),
+            incoming.sender_id
+        );
+        return false;
+    }
+    !(incoming.text.trim().is_empty() && incoming.upload.is_none())
+}
+
+/// Commands and confirmations are always handled on their own, never folded
+/// into a burst: `YES <code>` must arrive as a direct, exact user message.
+fn is_standalone_message(incoming: &IncomingMessage) -> bool {
+    let text = incoming.text.trim_start();
+    text.starts_with('/')
+        || text
+            .get(..4)
+            .is_some_and(|head| head.eq_ignore_ascii_case("yes "))
+        || text.eq_ignore_ascii_case("yes")
+}
+
+fn can_join_burst(current: &IncomingMessage, next: &IncomingMessage) -> bool {
+    next.conversation_id == current.conversation_id
+        && next.sender_id == current.sender_id
+        && !is_standalone_message(next)
+        && !(current.upload.is_some() && next.upload.is_some())
+}
+
+/// Fold `next` into `current`: texts are kept in order on separate lines, the
+/// reply target becomes the newest message, and at most one upload is kept.
+fn merge_burst(current: &mut IncomingMessage, next: IncomingMessage) {
+    let next_text = next.text.trim();
+    if !next_text.is_empty() {
+        if current.text.trim().is_empty() {
+            current.text = next_text.to_string();
+        } else {
+            current.text = format!("{}\n{}", current.text.trim_end(), next_text);
+        }
+    }
+    current.reply_context = match (current.reply_context.take(), next.reply_context) {
+        (Some(left), Some(right)) => Some(format!("{left}\n{right}")),
+        (left, right) => left.or(right),
+    };
+    if next.upload.is_some() {
+        current.upload = next.upload;
+    }
+    current.timestamp_ms = next.timestamp_ms;
+    if next.reply.is_some() {
+        current.reply = next.reply;
+    }
+}
+
+/// Collect messages the same person sends in quick succession (and anything
+/// that queued while the previous turn was running) into one turn. Each new
+/// message restarts the quiet window; other chats' messages are deferred.
+async fn gather_burst<C: Channel>(
+    channel: &mut C,
+    first: IncomingMessage,
+    deferred: &mut VecDeque<IncomingMessage>,
+) -> IncomingMessage {
+    let mut current = first;
+    let window = channel.burst_window();
+    if window.is_zero() || is_standalone_message(&current) {
+        return current;
+    }
+    let deadline = tokio::time::Instant::now() + BURST_MAX_WAIT;
+    let mut merged = 1;
+    // Messages from this chat that were already deferred join first, in order.
+    let mut index = 0;
+    while index < deferred.len() && merged < BURST_MAX_MESSAGES {
+        if deferred[index].conversation_id != current.conversation_id {
+            index += 1;
+            continue;
+        }
+        if !can_join_burst(&current, &deferred[index]) {
+            return current;
+        }
+        if let Some(next) = deferred.remove(index) {
+            merge_burst(&mut current, next);
+            merged += 1;
+        }
+    }
+    while merged < BURST_MAX_MESSAGES {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let wait = window.min(deadline - now);
+        let Ok(Some(next)) = tokio::time::timeout(wait, channel.recv()).await else {
+            break;
+        };
+        if !admit_incoming(channel, &next) {
+            continue;
+        }
+        if next.conversation_id != current.conversation_id {
+            deferred.push_back(next);
+            continue;
+        }
+        if !can_join_burst(&current, &next) {
+            deferred.push_back(next);
+            break;
+        }
+        merge_burst(&mut current, next);
+        merged += 1;
+    }
+    if merged > 1 {
+        tracing::info!(
+            "{} folded {merged} messages into one turn for {}",
+            channel.name(),
+            current.conversation_id
+        );
+    }
+    current
 }
 
 fn load_channel_session<C: Channel>(
@@ -1368,6 +1507,126 @@ mod tests {
         fn is_allowed(&self, sender_id: &str) -> bool {
             sender_id == "owner"
         }
+    }
+
+    /// Channel whose recv yields queued messages, then waits forever.
+    struct QueueChannel {
+        queue: VecDeque<IncomingMessage>,
+    }
+
+    #[async_trait::async_trait]
+    impl Channel for QueueChannel {
+        fn name(&self) -> &'static str {
+            "queue"
+        }
+
+        fn burst_window(&self) -> std::time::Duration {
+            std::time::Duration::from_millis(50)
+        }
+
+        async fn recv(&mut self) -> Option<IncomingMessage> {
+            match self.queue.pop_front() {
+                Some(message) => Some(message),
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn send_text(
+            &self,
+            _conversation_id: &str,
+            _text: &str,
+            _reply: Option<&ReplyReference>,
+        ) -> Result<(), IronclawError> {
+            Ok(())
+        }
+
+        fn is_allowed(&self, sender_id: &str) -> bool {
+            sender_id != "stranger"
+        }
+    }
+
+    fn chat_message(conversation: &str, sender: &str, text: &str, at: u64) -> IncomingMessage {
+        IncomingMessage {
+            sender_id: sender.to_string(),
+            conversation_id: conversation.to_string(),
+            text: text.to_string(),
+            timestamp_ms: at,
+            upload: None,
+            reply_context: None,
+            reply: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn burst_of_messages_from_one_chat_becomes_one_turn() {
+        let mut channel = QueueChannel {
+            queue: VecDeque::from([
+                chat_message("chat-a", "owner", "also check the calendar", 2),
+                chat_message("chat-b", "friend", "hello from b", 3),
+                chat_message("chat-a", "stranger", "ignored", 4),
+                chat_message("chat-a", "owner", "and draft a reply", 5),
+                chat_message("chat-a", "owner", "YES 123456", 6),
+                chat_message("chat-a", "owner", "after the confirmation", 7),
+            ]),
+        };
+        let mut deferred = VecDeque::new();
+        let first = chat_message("chat-a", "owner", "first thought", 1);
+
+        let turn = gather_burst(&mut channel, first, &mut deferred).await;
+        assert_eq!(
+            turn.text,
+            "first thought\nalso check the calendar\nand draft a reply"
+        );
+        assert_eq!(turn.timestamp_ms, 5);
+        // Other chats and the confirmation wait their turn, in order.
+        assert_eq!(deferred.len(), 2);
+        assert_eq!(deferred[0].conversation_id, "chat-b");
+        assert_eq!(deferred[1].text, "YES 123456");
+
+        // A confirmation is always its own turn.
+        let confirmation = deferred.remove(1).expect("confirmation");
+        let turn = gather_burst(&mut channel, confirmation, &mut deferred).await;
+        assert_eq!(turn.text, "YES 123456");
+    }
+
+    #[tokio::test]
+    async fn zero_burst_window_answers_each_message() {
+        struct Immediate(QueueChannel);
+        #[async_trait::async_trait]
+        impl Channel for Immediate {
+            fn name(&self) -> &'static str {
+                "immediate"
+            }
+            fn burst_window(&self) -> std::time::Duration {
+                std::time::Duration::ZERO
+            }
+            async fn recv(&mut self) -> Option<IncomingMessage> {
+                self.0.recv().await
+            }
+            async fn send_text(
+                &self,
+                conversation_id: &str,
+                text: &str,
+                reply: Option<&ReplyReference>,
+            ) -> Result<(), IronclawError> {
+                self.0.send_text(conversation_id, text, reply).await
+            }
+            fn is_allowed(&self, sender_id: &str) -> bool {
+                self.0.is_allowed(sender_id)
+            }
+        }
+        let mut channel = Immediate(QueueChannel {
+            queue: VecDeque::from([chat_message("chat-a", "owner", "second", 2)]),
+        });
+        let mut deferred = VecDeque::new();
+        let turn = gather_burst(
+            &mut channel,
+            chat_message("chat-a", "owner", "first", 1),
+            &mut deferred,
+        )
+        .await;
+        assert_eq!(turn.text, "first");
+        assert_eq!(channel.0.queue.len(), 1);
     }
 
     fn upload_named(filename: &str, data: &[u8]) -> UploadedFile {

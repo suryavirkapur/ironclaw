@@ -139,6 +139,10 @@ pub struct HostLlmConfig {
     pub vision: bool,
 }
 
+fn default_whatsapp_burst_window_ms() -> u64 {
+    2500
+}
+
 fn default_true() -> bool {
     true
 }
@@ -305,6 +309,10 @@ pub struct HostWhatsAppConfig {
     /// and get the personal-assistant identity, exactly like the self-chat.
     #[serde(default)]
     pub owner_numbers: Vec<String>,
+    /// Quiet period (ms) after a message before the agent answers, so several
+    /// quick messages become one turn. 0 answers every message separately.
+    #[serde(default = "default_whatsapp_burst_window_ms")]
+    pub burst_window_ms: u64,
     #[serde(default)]
     pub phone_number_id: Option<String>,
     #[serde(default = "default_whatsapp_graph_api_version")]
@@ -423,6 +431,7 @@ impl Default for HostWhatsAppConfig {
             self_chat_enabled: default_whatsapp_self_chat(),
             pair_phone_number: None,
             owner_numbers: vec![],
+            burst_window_ms: default_whatsapp_burst_window_ms(),
             groups: vec![],
             require_mention: default_whatsapp_require_mention(),
             max_media_bytes: default_whatsapp_max_media_bytes(),

@@ -116,6 +116,10 @@ impl Channel for WhatsAppChannel {
             .min(MAX_INBOUND_FILE_BYTES as u64)
     }
 
+    fn burst_window(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.config.burst_window_ms)
+    }
+
     async fn recv(&mut self) -> Option<IncomingMessage> {
         let incoming = self.rx.recv().await?;
         self.refresh_own_user_keys().await;
