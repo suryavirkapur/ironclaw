@@ -340,8 +340,7 @@ pub(crate) fn ensure_gateway_request_authorized(
     }
     let node_id = query
         .node_id
-        .as_ref()
-        .map(|value| value.as_str())
+        .as_deref()
         .or_else(|| {
             headers.and_then(|all| {
                 all.get("x-gateway-node-id")

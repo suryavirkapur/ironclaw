@@ -106,15 +106,15 @@ pub fn default_config_path() -> Result<PathBuf, IronclawError> {
 
 pub fn resolve_config_path(cli_config: Option<&Path>) -> Result<PathBuf, IronclawError> {
     if let Some(path) = cli_config {
-        return Ok(absolute_path(path)?);
+        return absolute_path(path);
     }
     if let Ok(path) = std::env::var("IRONCLAWD_CONFIG") {
         let trimmed = path.trim();
         if !trimmed.is_empty() {
-            return Ok(absolute_path(Path::new(trimmed))?);
+            return absolute_path(Path::new(trimmed));
         }
     }
-    Ok(absolute_path(&default_config_path()?)?)
+    absolute_path(&default_config_path()?)
 }
 
 pub fn config_root(config_path: &Path) -> Result<PathBuf, IronclawError> {

@@ -922,7 +922,7 @@ pub fn maybe_summarize_session(
     now_ms: u64,
 ) -> Result<Option<SummaryOutcome>, MemoryError> {
     let cadence = 20usize;
-    if user_messages.is_empty() || user_messages.len() % cadence != 0 {
+    if user_messages.is_empty() || !user_messages.len().is_multiple_of(cadence) {
         return Ok(None);
     }
 

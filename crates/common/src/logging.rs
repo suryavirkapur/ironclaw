@@ -11,12 +11,13 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{reload, EnvFilter};
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum LogLevel {
     Noop,
     Error,
     Warn,
+    #[default]
     Info,
     Debug,
     Trace,
@@ -49,12 +50,6 @@ impl LogLevel {
             Self::Debug => 4,
             Self::Trace => 5,
         }
-    }
-}
-
-impl Default for LogLevel {
-    fn default() -> Self {
-        Self::Info
     }
 }
 
@@ -349,7 +344,7 @@ fn cleanup_rotated_logs(base_file: &Path, keep: usize) -> io::Result<()> {
         files.push((path, modified));
     }
 
-    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     for (index, (path, _)) in files.into_iter().enumerate() {
         if index >= keep {
             let _ = std::fs::remove_file(path);

@@ -234,7 +234,6 @@ pub(crate) fn personal_mcp_prompt_context(state: &AppState, agent_id: &str) -> S
 
 /// Describe host-only execution truthfully for this agent: whether a shell is
 /// available and how far file access reaches depend on its host tool policy.
-
 pub(crate) fn host_execution_environment(
     config: &HostConfig,
     agent_id: &str,

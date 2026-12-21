@@ -1559,7 +1559,6 @@ pub(crate) fn channel_firecracker_requirement_error(
 mod tests {
     use super::*;
     use common::transport::Transport;
-    use AppState;
 
     struct MockChannel;
 
@@ -2576,10 +2575,5 @@ mod tests {
             .map(|message| message.text.as_str())
             .collect::<Vec<_>>();
         assert_eq!(transcript_texts, ["proactive", "report caption"]);
-    }
-
-    #[allow(dead_code)]
-    fn assert_app_state_send_sync(state: &AppState) -> &AppState {
-        state
     }
 }

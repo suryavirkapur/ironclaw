@@ -378,8 +378,10 @@ pub fn new_agent(spec: &CreateAgentSpec) -> Result<AgentManifest, MarketplaceErr
         .filter(|value| !value.is_empty())
         .unwrap_or("Help teammates with assigned work and report evidence.")
         .to_string();
-    let mut wasm = WasmPolicy::default();
-    wasm.may_create = true;
+    let wasm = WasmPolicy {
+        may_create: true,
+        ..WasmPolicy::default()
+    };
     let mut a2a = A2aPolicy::default();
     if let Some(manager) = spec
         .reports_to

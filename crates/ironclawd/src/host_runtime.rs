@@ -254,7 +254,6 @@ pub(crate) fn owner_subagents_allowed(config: &HostConfig, agent_id: &str) -> bo
 
 /// The owner sub-agent escape hatch is still limited to skills explicitly
 /// published by a registered assignee; it does not make arbitrary task shapes valid.
-
 pub(crate) fn owner_delegation_capability_allowed(
     state: &AppState,
     requester: &str,
@@ -284,7 +283,6 @@ pub(crate) fn add_owner_assistant_tools(state: &AppState, agent_id: &str, tools:
 /// In host-only mode there is no guest, so whether `bash` is offered to the
 /// owner assistant and to WhatsApp contacts comes from the host permission
 /// tiers, not the guest config. Other agents keep their historic tool set.
-
 pub(crate) fn apply_host_only_shell(state: &AppState, agent_id: &str, tools: &mut Vec<String>) {
     if state.execution_mode != RuntimeExecutionMode::HostOnly {
         return;

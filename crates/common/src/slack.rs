@@ -50,17 +50,6 @@ impl SlackResponse {
     }
 }
 
-#[allow(dead_code)]
-pub fn validate_slack_signature(
-    _signing_secret: &str,
-    _timestamp: &str,
-    _body: &str,
-    _signature: &str,
-) -> Result<(), SlackError> {
-    tracing::warn!("slack signature validation is stubbed - not secure for production");
-    Ok(())
-}
-
 pub fn parse_slack_message(body: &str) -> Result<SlackWebhookPayload, SlackError> {
     serde_json::from_str(body).map_err(|e| SlackError::Message(format!("parse failed: {}", e)))
 }

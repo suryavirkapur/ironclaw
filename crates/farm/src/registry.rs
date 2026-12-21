@@ -111,7 +111,7 @@ impl FarmRegistry {
                 std::fs::create_dir_all(parent).map_err(|err| RegistryError::io(parent, err))?;
             }
         }
-        let body = toml::to_string_pretty(manifest).map_err(|err| RegistryError::TomlWrite(err))?;
+        let body = toml::to_string_pretty(manifest).map_err(RegistryError::TomlWrite)?;
         std::fs::write(path, body).map_err(|err| RegistryError::io(path, err))?;
         Ok(())
     }
