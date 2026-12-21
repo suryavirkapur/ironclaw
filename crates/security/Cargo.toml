@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-hex = "*"
+hex = "0.4"
 rand = "*"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "*", features = ["derive"] }

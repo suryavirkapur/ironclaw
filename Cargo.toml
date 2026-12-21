@@ -7,7 +7,6 @@ members = [
   "crates/tools",
   "crates/memory",
   "crates/channels",
-  "crates/heartbeat",
   "crates/ironclaw-cli",
   "crates/farm",
   "crates/ironclaw-app",

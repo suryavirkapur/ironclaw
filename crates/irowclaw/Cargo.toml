@@ -10,7 +10,7 @@ base64 = "*"
 chrono = "*"
 common = { path = "../common" }
 farm = { path = "../farm", features = ["wasm-runtime"] }
-hex = "*"
+hex = "0.4"
 memory = { path = "../memory" }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "*", features = ["derive"] }
