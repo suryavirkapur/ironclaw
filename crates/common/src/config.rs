@@ -134,6 +134,13 @@ pub struct HostLlmConfig {
     pub base_url: String,
     #[serde(default = "default_host_llm_api")]
     pub api: HostLlmApi,
+    /// The model accepts image input; enables the host-only `view_image` tool.
+    #[serde(default = "default_true")]
+    pub vision: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_host_llm_api() -> HostLlmApi {
@@ -506,6 +513,7 @@ impl HostConfig {
                 model: "gpt-5-mini".to_string(),
                 base_url: "https://api.openai.com/v1".to_string(),
                 api: HostLlmApi::Responses,
+                vision: true,
             },
             telegram: HostTelegramConfig::default(),
             whatsapp: HostWhatsAppConfig::default(),

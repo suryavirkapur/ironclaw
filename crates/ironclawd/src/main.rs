@@ -3702,6 +3702,12 @@ questions about this machine, such as disk space, OS, processes or files.",
     } else {
         text.push_str(" There is no shell or code execution for you in this mode; only the tools you were given exist.");
     }
+    if tool_specs.iter().any(|spec| spec.name == "view_image") {
+        text.push_str(
+            " You can see images: call view_image on a screenshot you saved or on a photo the user \
+attached, and the picture is shown to you. Never say you cannot see images.",
+        );
+    }
     text
 }
 
@@ -3986,7 +3992,22 @@ async fn run_host_turn(
             ToolPlan::Tools { calls } => calls,
         };
         for PlannedToolCall { tool, input } in calls {
-            let (ok, output) = if tool == "whatsapp_react" {
+            let mut images = Vec::new();
+            let (ok, output) = if tool == "view_image" {
+                if !allowed_tools.iter().any(|t| t == "view_image") {
+                    (false, "tool not allowed: view_image".to_string())
+                } else {
+                    let policy =
+                        permissions::host_tool_policy_for_agent(&state.host_config, user_id);
+                    match host_tools::view_image(user_id, &input, &policy).await {
+                        Ok((summary, image)) => {
+                            images.push(image);
+                            (true, summary)
+                        }
+                        Err(err) => (false, err),
+                    }
+                }
+            } else if tool == "whatsapp_react" {
                 if !allowed_tools.iter().any(|t| t == "whatsapp_react") {
                     (false, "tool not allowed: whatsapp_react".to_string())
                 } else if let Some(ctx) = reaction_ctx {
@@ -4021,6 +4042,7 @@ async fn run_host_turn(
                 input,
                 ok,
                 output: truncate_tool_output(&output),
+                images,
             });
         }
     }
@@ -4312,6 +4334,9 @@ fn apply_host_only_shell(state: &AppState, agent_id: &str, tools: &mut Vec<Strin
     tools.retain(|tool| tool != "bash");
     if permissions::host_tool_policy_for_agent(&state.host_config, agent_id).allow_bash {
         tools.push("bash".to_string());
+    }
+    if state.host_config.llm.vision {
+        tools.push("view_image".to_string());
     }
 }
 
@@ -5691,6 +5716,7 @@ __________
             input: "{}".to_string(),
             ok: true,
             output: serde_json::to_string(&task).unwrap(),
+            images: Vec::new(),
         }];
         let await_plan = deterministic_await_a2a_plan(&observations, &tools).unwrap();
         let ToolPlan::Tool { tool, input } = await_plan else {

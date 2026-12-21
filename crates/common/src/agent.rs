@@ -14,11 +14,22 @@ pub struct PlannedToolCall {
     pub input: String,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ToolObservation {
     pub iteration: usize,
     pub tool: String,
     pub input: String,
     pub ok: bool,
     pub output: String,
+    /// Images a tool produced for the model to look at (e.g. `view_image`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ObservedImage>,
+}
+
+/// An image attached to a tool observation, sent to vision-capable models.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ObservedImage {
+    /// `image/png`, `image/jpeg`, `image/webp` or `image/gif`.
+    pub mime_type: String,
+    pub data_base64: String,
 }

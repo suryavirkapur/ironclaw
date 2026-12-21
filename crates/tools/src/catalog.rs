@@ -130,6 +130,10 @@ pub fn tool_spec(name: &str) -> ToolSpec {
             "List cron jobs configured inside the Firecracker guest.",
             object(json!({}), &[]),
         ),
+        "view_image" => (
+            "Look at an image file (PNG, JPEG, WebP or GIF), such as a screenshot you just took or a photo the user sent. The image itself is shown to you, so you can read on-screen text and describe what is visible. Paths are relative to your workspace unless absolute.",
+            object(json!({"path": {"type": "string", "description": "Image file path"}}), &["path"]),
+        ),
         "weather" => (
             "Fetch live weather from the allowlisted weather service without fallback data.",
             object(

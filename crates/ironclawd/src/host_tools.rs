@@ -81,6 +81,147 @@ pub async fn run_host_tool_with_policy(
     }
 }
 
+/// Largest image file `view_image` will read before downscaling.
+const MAX_VIEW_IMAGE_SOURCE_BYTES: u64 = 40 * 1024 * 1024;
+/// Largest image actually sent to the model.
+const MAX_VIEW_IMAGE_SEND_BYTES: usize = 4 * 1024 * 1024;
+/// Longest edge after downscaling; enough to read on-screen text.
+const VIEW_IMAGE_MAX_EDGE: u32 = 2000;
+
+/// Load an image for the model to look at. Large images (e.g. a 4K
+/// screenshot) are downscaled to JPEG with ImageMagick when it is installed.
+pub async fn view_image(
+    user_id: &str,
+    input: &str,
+    policy: &HostToolPolicy,
+) -> Result<(String, common::agent::ObservedImage), String> {
+    let ws_root = host_workspace_root(user_id)?;
+    view_image_in(&ws_root, input, policy).await
+}
+
+async fn view_image_in(
+    ws_root: &Path,
+    input: &str,
+    policy: &HostToolPolicy,
+) -> Result<(String, common::agent::ObservedImage), String> {
+    use base64::Engine as _;
+
+    let path = image_path_from_input(input)?;
+    let full = resolve_file_path(ws_root, &path, policy, false)?;
+    let metadata = tokio::fs::metadata(&full)
+        .await
+        .map_err(|e| format!("cannot open image {path}: {e}"))?;
+    if !metadata.is_file() {
+        return Err(format!("{path} is not a file"));
+    }
+    if metadata.len() > MAX_VIEW_IMAGE_SOURCE_BYTES {
+        return Err(format!(
+            "{path} is {} bytes; images over {} bytes are not viewed",
+            metadata.len(),
+            MAX_VIEW_IMAGE_SOURCE_BYTES
+        ));
+    }
+    let original = tokio::fs::read(&full)
+        .await
+        .map_err(|e| format!("read failed: {e}"))?;
+    let Some(original_mime) = sniff_image_mime(&original) else {
+        return Err(format!("{path} is not a PNG, JPEG, WebP or GIF image"));
+    };
+
+    let (bytes, mime, note) = match downscale_image(&full).await {
+        Some(scaled)
+            if scaled.len() < original.len() || original.len() > MAX_VIEW_IMAGE_SEND_BYTES =>
+        {
+            (
+                scaled,
+                "image/jpeg",
+                format!(", downscaled to at most {VIEW_IMAGE_MAX_EDGE}px"),
+            )
+        }
+        _ => (original, original_mime, String::new()),
+    };
+    if bytes.len() > MAX_VIEW_IMAGE_SEND_BYTES {
+        return Err(format!(
+            "{path} is too large to view ({} bytes); resize it first",
+            bytes.len()
+        ));
+    }
+    let summary = format!(
+        "Image {path} ({mime}, {} bytes{note}) is attached below for you to look at.",
+        bytes.len()
+    );
+    Ok((
+        summary,
+        common::agent::ObservedImage {
+            mime_type: mime.to_string(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        },
+    ))
+}
+
+fn image_path_from_input(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    let path = serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("path")
+                .and_then(|p| p.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| trimmed.to_string());
+    if path.trim().is_empty() {
+        return Err("view_image needs a path".to_string());
+    }
+    Ok(path.trim().to_string())
+}
+
+pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+/// Downscale with ImageMagick (`magick`, else `convert`) to a JPEG whose
+/// longest edge is at most `VIEW_IMAGE_MAX_EDGE`. `None` if unavailable.
+async fn downscale_image(path: &Path) -> Option<Vec<u8>> {
+    use tokio::process::Command;
+    let source = format!("{}[0]", path.display());
+    let geometry = format!("{VIEW_IMAGE_MAX_EDGE}x{VIEW_IMAGE_MAX_EDGE}>");
+    for program in ["magick", "convert"] {
+        let output = tokio::time::timeout(
+            Duration::from_secs(20),
+            Command::new(program)
+                .arg(&source)
+                .args([
+                    "-auto-orient",
+                    "-resize",
+                    &geometry,
+                    "-quality",
+                    "82",
+                    "jpeg:-",
+                ])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        if let Ok(Ok(output)) = output {
+            if output.status.success() && sniff_image_mime(&output.stdout) == Some("image/jpeg") {
+                return Some(output.stdout);
+            }
+        }
+    }
+    None
+}
+
 pub fn truncate_tool_output(output: &str) -> String {
     if output.chars().count() <= MAX_TOOL_OUTPUT_CHARS {
         return output.to_string();
@@ -741,5 +882,56 @@ mod tests {
         assert!(output.contains("mainly clear"));
         assert!(output.contains("rain"));
         assert!(output.contains("Source: https://api.open-meteo.com/v1/forecast"));
+    }
+
+    #[tokio::test]
+    async fn view_image_attaches_workspace_images_and_rejects_others() {
+        let root = std::env::temp_dir().join(format!("ironclaw-view-image-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // 1x1 PNG.
+        let png = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        )
+        .unwrap();
+        std::fs::write(root.join("shot.png"), &png).unwrap();
+        std::fs::write(root.join("notes.txt"), b"hello").unwrap();
+        let policy = HostToolPolicy::sandboxed_default();
+
+        let (summary, image) = super::view_image_in(&root, r#"{"path":"shot.png"}"#, &policy)
+            .await
+            .expect("view png");
+        assert!(summary.contains("shot.png"));
+        assert!(image.mime_type == "image/png" || image.mime_type == "image/jpeg");
+        assert!(!image.data_base64.is_empty());
+
+        let err = super::view_image_in(&root, "notes.txt", &policy)
+            .await
+            .unwrap_err();
+        assert!(err.contains("not a PNG"));
+        let err = super::view_image_in(&root, "/etc/hostname", &policy)
+            .await
+            .unwrap_err();
+        assert!(err.contains("escapes"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sniffs_common_image_formats() {
+        assert_eq!(
+            super::sniff_image_mime(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(
+            super::sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            super::sniff_image_mime(b"RIFF\0\0\0\0WEBPVP8 "),
+            Some("image/webp")
+        );
+        assert_eq!(super::sniff_image_mime(b"GIF89a.."), Some("image/gif"));
+        assert_eq!(super::sniff_image_mime(b"%PDF-1.7"), None);
     }
 }

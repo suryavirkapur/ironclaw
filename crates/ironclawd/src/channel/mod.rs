@@ -793,8 +793,13 @@ pub(crate) fn stage_host_upload(
 }
 
 fn with_host_upload_note(text: &str, staged: &StagedHostUpload) -> String {
+    let how = if staged.mime_type.starts_with("image/") {
+        "Call view_image on that path to see it."
+    } else {
+        "Inspect it with the available host tools."
+    };
     let note = format!(
-        "[Attached file saved in the host workspace at {} ({}, {} bytes). Inspect it with the available host tools.]",
+        "[Attached file saved in the host workspace at {} ({}, {} bytes). {how}]",
         staged.relative_path, staged.mime_type, staged.size_bytes
     );
     if text.trim().is_empty() {

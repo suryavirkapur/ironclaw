@@ -1279,6 +1279,7 @@ async fn run_guest_tools_turn<T: Transport>(
                     input: text,
                     ok: false,
                     output: "This is only a statement of future intent. Continue the delegated task now using tools and teammates; return an answer only after the requested work and verification are complete.".to_string(),
+                    images: Vec::new(),
                 });
                 continue;
             }
@@ -1306,6 +1307,7 @@ async fn run_guest_tools_turn<T: Transport>(
                                  run a representative compile/syntax and execution smoke test that \
                                  references this path, repair failures, then publish again"
                         )),
+                        images: Vec::new(),
                     });
                     continue;
                 }
@@ -1328,6 +1330,7 @@ async fn run_guest_tools_turn<T: Transport>(
                     input,
                     ok,
                     output: truncate_observation(&output),
+                    images: Vec::new(),
                 }),
             }
         }
