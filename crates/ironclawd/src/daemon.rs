@@ -296,8 +296,19 @@ pub fn stop_daemon(pid_file: &Path) -> Result<(), IronclawError> {
                 return Err(IronclawError::new(format!("send sigterm failed: {err}")));
             }
         }
-        let _ = kill(pid, None);
-        let _ = std::fs::remove_file(pid_file);
+        // Wait for the old process to exit so a quick restart never runs two
+        // daemons on the same WhatsApp session or ports.
+        let deadline = std::time::Instant::now() + STOP_TIMEOUT;
+        while kill(pid, None).is_ok() {
+            if std::time::Instant::now() >= deadline {
+                return Err(IronclawError::new(format!(
+                    "daemon {pid} did not exit within {}s after SIGTERM",
+                    STOP_TIMEOUT.as_secs()
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        remove_pid_file_if_owned(pid_file, pid.as_raw());
     }
     #[cfg(not(unix))]
     {
@@ -326,7 +337,17 @@ impl PidFileGuard {
 
 impl Drop for PidFileGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.pid_file);
+        remove_pid_file_if_owned(&self.pid_file, std::process::id() as i32);
+    }
+}
+
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Remove the pid file only while it still names `pid`. A daemon that is slow
+/// to exit must not delete the pid file of the daemon that replaced it.
+fn remove_pid_file_if_owned(pid_file: &Path, pid: i32) {
+    if read_pid(pid_file).ok() == Some(pid) {
+        let _ = std::fs::remove_file(pid_file);
     }
 }
 
@@ -347,6 +368,25 @@ fn read_pid(path: &Path) -> Result<i32, IronclawError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pid_file_is_only_removed_by_its_owner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ironclawd.pid");
+        std::fs::write(&path, "4242\n").expect("write");
+        remove_pid_file_if_owned(&path, 1);
+        assert!(
+            path.exists(),
+            "a stale daemon must not delete its successor's pid file"
+        );
+        remove_pid_file_if_owned(&path, 4242);
+        assert!(!path.exists());
+
+        let guard = PidFileGuard::create(path.clone()).expect("guard");
+        std::fs::write(&path, "4242\n").expect("overwrite");
+        drop(guard);
+        assert!(path.exists());
+    }
 
     #[test]
     fn cli_args_defaults() {
