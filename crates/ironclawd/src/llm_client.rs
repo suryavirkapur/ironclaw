@@ -38,6 +38,17 @@ enum NativeCompletion {
     ToolCalls(Vec<ToolCall>),
 }
 
+const EMPTY_COMPLETION: &str = "response contained neither a tool call nor text";
+
+fn is_empty_completion_error(err: &LlmClientError) -> bool {
+    err.to_string().contains(EMPTY_COMPLETION)
+}
+
+/// Output budget per model call. Reasoning models spend part of it thinking
+/// before they answer (often most of 1k tokens on a moderate question), so a
+/// small cap returns an empty answer.
+const MAX_OUTPUT_TOKENS: u64 = 16_384;
+
 struct CompleteFn<M: CompletionModel> {
     model: M,
 }
@@ -55,7 +66,7 @@ impl<M: CompletionModel + 'static> ProviderComplete for CompleteFn<M> {
             let mut builder = model
                 .completion_request(request.prompt)
                 .messages(request.history)
-                .max_tokens_opt(Some(1024));
+                .max_tokens_opt(Some(MAX_OUTPUT_TOKENS));
             if let Some(preamble) = request.preamble {
                 builder = builder.preamble(preamble);
             }
@@ -86,9 +97,7 @@ impl<M: CompletionModel + 'static> ProviderComplete for CompleteFn<M> {
                 .collect::<Vec<_>>()
                 .join("\n");
             if text.trim().is_empty() {
-                return Err(CompletionError::ResponseError(
-                    "response contained neither a tool call nor text".into(),
-                ));
+                return Err(CompletionError::ResponseError(EMPTY_COMPLETION.into()));
             }
             Ok(NativeCompletion::Text(text))
         })
@@ -251,14 +260,25 @@ impl LlmClient {
         history: Option<&[ConversationMessage]>,
         observations: Option<&[ToolLoopObservation]>,
     ) -> Result<ToolPlan, LlmClientError> {
-        let request = build_native_planning_request(
-            user_text,
-            tools,
-            memory_block,
-            history,
-            observations.unwrap_or_default(),
-        )?;
-        match self.request(request).await? {
+        let build = || {
+            build_native_planning_request(
+                user_text,
+                tools,
+                memory_block,
+                history,
+                observations.unwrap_or_default(),
+            )
+        };
+        // Cheap providers occasionally return a completion with no text and no
+        // tool call; one retry almost always gets a real answer.
+        let completion = match self.request(build()?).await {
+            Err(err) if is_empty_completion_error(&err) => {
+                tracing::warn!("model returned an empty completion; retrying once");
+                self.request(build()?).await?
+            }
+            other => other?,
+        };
+        match completion {
             NativeCompletion::Text(text) if text.trim().is_empty() => {
                 Err(LlmClientError::new("answer was empty"))
             }
