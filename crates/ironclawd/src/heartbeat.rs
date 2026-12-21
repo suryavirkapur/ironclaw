@@ -94,11 +94,17 @@ fn state_path(state: &AppState) -> PathBuf {
 }
 
 fn load_state(path: &Path, now_ms: i64) -> Result<HeartbeatState, String> {
-    Ok(read_private_json(path)?.unwrap_or(HeartbeatState {
-        // First start: wait one interval rather than checking in on boot.
+    if let Some(saved) = read_private_json(path)? {
+        return Ok(saved);
+    }
+    // First start: wait one interval rather than checking in on boot. Persist
+    // it, or every tick would see a fresh "first start" and never come due.
+    let fresh = HeartbeatState {
         last_run_ms: now_ms,
         recent: Vec::new(),
-    }))
+    };
+    write_private_json(path, &fresh)?;
+    Ok(fresh)
 }
 
 async fn run_heartbeat_tick(state: &AppState) -> Result<(), String> {
@@ -444,8 +450,11 @@ mod tests {
     #[test]
     fn first_start_waits_one_interval() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let loaded = load_state(&dir.path().join("heartbeat.json"), 42).expect("load");
+        let path = dir.path().join("heartbeat.json");
+        let loaded = load_state(&path, 42).expect("load");
         assert_eq!(loaded.last_run_ms, 42);
         assert!(loaded.recent.is_empty());
+        let later = load_state(&path, 42 + 31 * MIN).expect("reload");
+        assert_eq!(later.last_run_ms, 42, "the first-start time must persist");
     }
 }
