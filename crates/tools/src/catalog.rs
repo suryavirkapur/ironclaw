@@ -20,7 +20,7 @@ impl ToolSpec {
 /// Host-only tools for the owner's personal assistant. They appear in the
 /// shared catalog because host and guest runtimes both need their schemas, but
 /// execution always happens on the host behind the owner-identity check.
-pub const OWNER_ASSISTANT_TOOL_NAMES: [&str; 7] = [
+pub const OWNER_ASSISTANT_TOOL_NAMES: [&str; 11] = [
     "routine_create",
     "routine_list",
     "routine_delete",
@@ -28,6 +28,10 @@ pub const OWNER_ASSISTANT_TOOL_NAMES: [&str; 7] = [
     "followup_list",
     "followup_done",
     "memory_remember",
+    "skill_list",
+    "skill_load",
+    "skill_save",
+    "skill_delete",
 ];
 
 pub fn is_owner_assistant_tool(name: &str) -> bool {
@@ -242,6 +246,35 @@ pub fn tool_spec(name: &str) -> ToolSpec {
         "memory_remember" => (
             "Remember a durable owner preference, constraint, person, or recurring decision in the owner memory store.",
             object(json!({"text": {"type": "string"}}), &["text"]),
+        ),
+        "skill_list" => (
+            "List available owner skill playbooks with their names and descriptions.",
+            object(json!({}), &[]),
+        ),
+        "skill_load" => (
+            "Load a skill playbook before doing a task it covers. Optionally pass file to read one UTF-8 supporting file from the skill directory.",
+            object(
+                json!({
+                    "name": {"type": "string", "description": "Lowercase kebab-case skill name"},
+                    "file": {"type": "string", "description": "Optional skill-relative UTF-8 file to read"}
+                }),
+                &["name"],
+            ),
+        ),
+        "skill_save" => (
+            "Create or overwrite an owner skill playbook when the owner asks to remember how a recurring task should be done. The body is markdown and may be at most 20 KB.",
+            object(
+                json!({
+                    "name": {"type": "string", "description": "Lowercase kebab-case skill name"},
+                    "description": {"type": "string", "description": "One-line description used to select the skill"},
+                    "body": {"type": "string", "description": "Markdown playbook body without YAML frontmatter"}
+                }),
+                &["name", "description", "body"],
+            ),
+        ),
+        "skill_delete" => (
+            "Delete an owner-authored skill override by name. Bundled skills cannot be deleted.",
+            object(json!({"name": {"type": "string"}}), &["name"]),
         ),
         "mcp_call" => (
             "Call one MCP tool explicitly granted to this agent. Credentials remain on the host.",
