@@ -37,6 +37,44 @@ pub struct HostConfig {
     pub credentials: HostCredentialsConfig,
     #[serde(default)]
     pub permissions: HostPermissionsConfig,
+    #[serde(default)]
+    pub computer: HostComputerConfig,
+}
+
+/// Desktop the `computer` tool drives. Unset fields fall back to the
+/// daemon's own `DISPLAY` / `XAUTHORITY` environment.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HostComputerConfig {
+    #[serde(default)]
+    pub display: Option<String>,
+    #[serde(default)]
+    pub xauthority: Option<String>,
+    /// Longest edge of screenshots sent to the model; the model's click
+    /// coordinates are scaled back to the real screen.
+    #[serde(default = "default_computer_screenshot_max_edge")]
+    pub screenshot_max_edge: u32,
+    /// Most planner steps in one turn, so a long desktop task cannot loop forever.
+    #[serde(default = "default_max_turn_steps")]
+    pub max_turn_steps: usize,
+}
+
+impl Default for HostComputerConfig {
+    fn default() -> Self {
+        Self {
+            display: None,
+            xauthority: None,
+            screenshot_max_edge: default_computer_screenshot_max_edge(),
+            max_turn_steps: default_max_turn_steps(),
+        }
+    }
+}
+
+fn default_computer_screenshot_max_edge() -> u32 {
+    1920
+}
+
+fn default_max_turn_steps() -> usize {
+    80
 }
 
 /// Host-command and filesystem permissions for host-only personal-assistant execution.
@@ -67,6 +105,10 @@ pub struct HostPermissionsConfig {
     /// Permit non-owner WhatsApp contacts/groups to execute sandboxed shell commands.
     #[serde(default)]
     pub non_owner_allow_bash: bool,
+    /// Let the owner assistant see and drive the desktop (X11) with the
+    /// `computer` tool: screenshots, mouse, keyboard and windows.
+    #[serde(default)]
+    pub owner_computer_use: bool,
 }
 
 impl Default for HostPermissionsConfig {
@@ -79,6 +121,7 @@ impl Default for HostPermissionsConfig {
             owner_extra_write_dirs: Vec::new(),
             owner_subagents_enabled: false,
             non_owner_allow_bash: false,
+            owner_computer_use: false,
         }
     }
 }
@@ -536,6 +579,7 @@ impl HostConfig {
             assistant: HostAssistantConfig::default(),
             credentials: HostCredentialsConfig::default(),
             permissions: HostPermissionsConfig::default(),
+            computer: HostComputerConfig::default(),
         }
     }
 }

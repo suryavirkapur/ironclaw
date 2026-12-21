@@ -130,6 +130,33 @@ pub fn tool_spec(name: &str) -> ToolSpec {
             "List cron jobs configured inside the Firecracker guest.",
             object(json!({}), &[]),
         ),
+        "computer" => (
+            "Use the owner's desktop: see the screen and control mouse and keyboard. Every action except windows/wait/cursor_position returns a fresh screenshot. Coordinates are pixels in the latest screenshot.",
+            object(
+                json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["screenshot", "click", "double_click", "right_click", "middle_click", "move", "drag", "type", "key", "scroll", "wait", "zoom", "windows", "focus_window", "open", "cursor_position"],
+                        "description": "screenshot: look at the screen. click/double_click/right_click/middle_click/move: at x,y. drag: from x,y to to_x,to_y. type: text into the focused field. key: keys like \"ctrl+l\", \"Return\" or \"ctrl+shift+t Tab\". scroll: direction (+ optional x,y, amount). wait: seconds. zoom: region x,y,width,height at higher resolution to read small text. windows: list open windows. focus_window: window id or title. open: target URL or file. cursor_position: where the pointer is."
+                    },
+                    "x": {"type": "number"},
+                    "y": {"type": "number"},
+                    "to_x": {"type": "number"},
+                    "to_y": {"type": "number"},
+                    "width": {"type": "number"},
+                    "height": {"type": "number"},
+                    "text": {"type": "string"},
+                    "keys": {"type": "string"},
+                    "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                    "amount": {"type": "integer", "minimum": 1, "maximum": 30},
+                    "seconds": {"type": "number", "minimum": 0, "maximum": 15},
+                    "window": {"type": "string"},
+                    "target": {"type": "string"},
+                    "screenshot": {"type": "boolean", "description": "Set false to skip the screenshot after this action (faster when chaining keystrokes)."}
+                }),
+                &["action"],
+            ),
+        ),
         "view_image" => (
             "Look at an image file (PNG, JPEG, WebP or GIF), such as a screenshot you just took or a photo the user sent. The image itself is shown to you, so you can read on-screen text and describe what is visible. Paths are relative to your workspace unless absolute.",
             object(json!({"path": {"type": "string", "description": "Image file path"}}), &["path"]),

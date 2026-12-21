@@ -4,6 +4,7 @@ mod api;
 mod assistant;
 mod auth_transport;
 mod channel;
+mod computer;
 mod confirmations;
 mod daemon;
 mod followups;
@@ -3702,6 +3703,16 @@ questions about this machine, such as disk space, OS, processes or files.",
     } else {
         text.push_str(" There is no shell or code execution for you in this mode; only the tools you were given exist.");
     }
+    if tool_specs.iter().any(|spec| spec.name == "computer") {
+        text.push_str(
+            " You can use the owner's desktop with the computer tool: take a screenshot first, act \
+with click/type/key/scroll using coordinates from the latest screenshot, and check the screenshot \
+returned after each action before the next step. Prefer keyboard shortcuts and the address bar over \
+hunting for buttons; use zoom to read small text. Before anything irreversible or outward-facing \
+(sending a message or email, posting, buying, deleting, changing settings) that the owner did not \
+explicitly ask for, stop and ask. Do not type passwords or secrets. When done, say what you did.",
+        );
+    }
     if tool_specs.iter().any(|spec| spec.name == "view_image") {
         text.push_str(
             " You can see images: call view_image on a screenshot you saved or on a photo the user \
@@ -3972,13 +3983,20 @@ async fn run_host_turn(
         &tool_specs,
     ));
     let mut observations = Vec::new();
+    let max_steps = state.host_config.computer.max_turn_steps.max(1);
 
     loop {
+        // Out of steps: ask for a final answer with no tools left to call.
+        let step_tools: &[tools::ToolSpec] = if observations.len() >= max_steps {
+            &[]
+        } else {
+            &tool_specs
+        };
         let plan = state
             .llm_client
             .plan_tool_or_answer(
                 user_text,
-                &tool_specs,
+                step_tools,
                 Some(memory_block.as_str()),
                 history,
                 Some(&observations),
@@ -3993,7 +4011,19 @@ async fn run_host_turn(
         };
         for PlannedToolCall { tool, input } in calls {
             let mut images = Vec::new();
-            let (ok, output) = if tool == "view_image" {
+            let (ok, output) = if tool == "computer" {
+                if !allowed_tools.iter().any(|t| t == "computer") {
+                    (false, "tool not allowed: computer".to_string())
+                } else {
+                    match computer::run_computer_action(&state.host_config.computer, &input).await {
+                        Ok((summary, shots)) => {
+                            images = shots;
+                            (true, summary)
+                        }
+                        Err(err) => (false, err),
+                    }
+                }
+            } else if tool == "view_image" {
                 if !allowed_tools.iter().any(|t| t == "view_image") {
                     (false, "tool not allowed: view_image".to_string())
                 } else {
@@ -4337,6 +4367,11 @@ fn apply_host_only_shell(state: &AppState, agent_id: &str, tools: &mut Vec<Strin
     }
     if state.host_config.llm.vision {
         tools.push("view_image".to_string());
+        if state.host_config.permissions.owner_computer_use
+            && agent_id == whatsapp_default_agent(&state.host_config)
+        {
+            tools.push("computer".to_string());
+        }
     }
 }
 
@@ -4488,6 +4523,30 @@ mod tests {
         configure(&mut config);
         let state = AppState::new(config).expect("assistant app state");
         (directory, state)
+    }
+
+    #[test]
+    fn computer_use_is_owner_only_and_opt_in() {
+        let (_directory, state) = personal_assistant_test_state();
+        assert!(!allowed_tools_for_agent(&state, "owner")
+            .iter()
+            .any(|tool| tool == "computer"));
+        let (_directory, state) = personal_assistant_test_state_with(|config| {
+            config.permissions.owner_computer_use = true;
+        });
+        let owner_tools = allowed_tools_for_agent(&state, "owner");
+        assert!(owner_tools.iter().any(|tool| tool == "computer"));
+        assert!(owner_tools.iter().any(|tool| tool == "view_image"));
+        assert!(
+            !allowed_tools_for_agent(&state, "whatsapp-contact-15551234567")
+                .iter()
+                .any(|tool| tool == "computer")
+        );
+        let specs = tool_specs_for_agent(&state, "owner", &owner_tools);
+        assert!(
+            host_execution_environment(&state.host_config, "owner", &specs)
+                .contains("computer tool")
+        );
     }
 
     #[test]
