@@ -5,7 +5,7 @@
 //! it. With `--config FILE` (or `IRONCLAWD_CONFIG`), FILE's parent directory is
 //! the root for every relative path in the file.
 
-use crate::IronclawError;
+use crate::state::IronclawError;
 use common::config::HostConfig;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};

@@ -1,8 +1,7 @@
 use super::{channel_transcript_path, Channel, IncomingMessage, ReplyReference, Session};
-use crate::{
-    create_channel_farm_task, now_ms, validate_inbound_upload, AppState, IronclawError,
-    MAX_INBOUND_FILE_BYTES,
-};
+use crate::host_runtime::create_channel_farm_task;
+use crate::state::{AppState, IronclawError};
+use crate::storage::{now_ms, validate_inbound_upload, MAX_INBOUND_FILE_BYTES};
 use common::proto::ironclaw::{Artifact, UploadedFile};
 use serde::{Deserialize, Serialize};
 use std::cmp::min;
@@ -499,7 +498,7 @@ impl Channel for TelegramChannel {
     fn initial_user_id(&self, state: &AppState, _conversation_id: &str) -> String {
         // Telegram admits only the owner chat, so it always gets the owner's
         // (personal assistant) identity.
-        crate::telegram_default_agent(&state.host_config)
+        crate::state::telegram_default_agent(&state.host_config)
     }
 
     async fn seed_conversation_ids(&self, _state: &AppState) -> Vec<String> {
@@ -1100,5 +1099,199 @@ mod tests {
         assert!(html.contains("<pre>"));
         assert!(html.contains("Name"));
         assert!(html.contains("Value"));
+    }
+}
+
+#[cfg(test)]
+mod main_tests {
+    use super::*;
+    use crate::channel::session::{
+        load_channel_transcript, save_channel_transcript, ChannelTranscript,
+        ChannelTranscriptMessage,
+    };
+
+    #[test]
+    fn telegram_team_commands_parse_assignments_and_bot_suffixes() {
+        assert_eq!(
+            parse_telegram_team_command(
+                "/assign backend-engineer implement_backend Build the billing API"
+            ),
+            Some(TelegramTeamCommand::Assign {
+                assignee: "backend-engineer".to_string(),
+                skill: "implement_backend".to_string(),
+                request: "Build the billing API".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_telegram_team_command("/team@ironclaw_demo_bot"),
+            Some(TelegramTeamCommand::Team)
+        );
+        assert_eq!(parse_telegram_team_command("hello"), None);
+    }
+
+    #[test]
+    fn telegram_agents_get_separate_session_ids() {
+        assert_eq!(
+            telegram_agent_session_id(42, "engineering-lead"),
+            "telegram-42-engineering-lead"
+        );
+        assert_ne!(
+            telegram_agent_session_id(42, "backend-engineer"),
+            telegram_agent_session_id(42, "frontend-engineer")
+        );
+    }
+
+    #[test]
+    fn telegram_commonmark_is_rendered_as_safe_html() {
+        let markdown = r#"The IP address **5.32.57.218** appears to be from a cloud provider.
+    
+    ---
+    
+    Done! Here's what I did:
+    
+    1. **Cleared** the old cron schedule
+    2. **Created** a new cron job
+    
+    - **ID**: thesis-reminder
+    - **Schedule**: Every 30 minutes (`*/30 * * * *`)
+    - **Message**: "<remind & notify>""#;
+        let html = render_telegram_html(markdown);
+        assert!(html.contains("<b>5.32.57.218</b>"));
+        assert!(html.contains("1. <b>Cleared</b>"));
+        assert!(html.contains("• <b>ID</b>: thesis-reminder"));
+        assert!(html.contains("<code>*/30 * * * *</code>"));
+        assert!(html.contains("&quot;&lt;remind &amp; notify&gt;&quot;"));
+        assert!(!html.contains("**"));
+    }
+
+    #[test]
+    fn telegram_markdown_tables_render_as_aligned_code_tables() {
+        let markdown = r#"**Database Summary**
+    
+    | Table | Rows | Description |
+    |-------|------|-------------|
+    | users | 50,000 | Registered users |
+    | order_items | 347,266 | Individual mod purchases |
+    
+    __________
+    
+    **Top Mod Buyer**
+    
+    | Metric | Value |
+    |--------|-------|
+    | Mods Purchased | 45 |
+    | Total Spent | $107.10 |"#;
+        let html = render_telegram_html(markdown);
+        assert!(html.contains("<b>Database Summary</b>"));
+        assert!(html.contains("<pre>Table"));
+        assert!(html.contains("users"));
+        assert!(html.contains("order_items"));
+        assert!(html.contains("Metric"));
+        assert!(html.contains("Total Spent"));
+        assert!(html.contains("────────"));
+        assert_eq!(html.matches("<pre>").count(), 2);
+        assert_eq!(html.matches("</pre>").count(), 2);
+        assert!(!html.contains("|-------|"));
+        assert!(!html.contains("__________"));
+    }
+
+    #[test]
+    fn telegram_send_message_selects_html_parse_mode() {
+        let request = TelegramSendMessageRequest {
+            chat_id: 42,
+            text: "<b>formatted</b>",
+            parse_mode: "HTML",
+        };
+        let json = serde_json::to_value(request).expect("serialize sendMessage request");
+        assert_eq!(json["parse_mode"], "HTML");
+    }
+
+    #[test]
+    fn telegram_offset_roundtrip() {
+        let path = std::env::temp_dir().join("ironclaw-telegram-offset-test.txt");
+        let _ = std::fs::remove_file(&path);
+        save_telegram_offset(&path, 44).expect("save offset");
+        let loaded = load_telegram_offset(&path).expect("load offset");
+        assert_eq!(loaded, 44);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn telegram_transcript_path_and_persistence_roundtrip() {
+        let root = std::env::temp_dir().join("ironclaw-transcript-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let path = telegram_transcript_path(&root, "telegram-7");
+        let transcript = ChannelTranscript {
+            messages: vec![ChannelTranscriptMessage {
+                role: "user".to_string(),
+                text: "hello".to_string(),
+                timestamp_ms: 1,
+            }],
+        };
+        let save = save_channel_transcript(&path, &transcript);
+        assert!(save.is_ok());
+        let loaded = load_channel_transcript(&path);
+        assert!(loaded.is_ok());
+        assert_eq!(loaded.unwrap_or_default().messages.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn telegram_update_json_parses_text_message() {
+        let json = r#"{
+                "ok": true,
+                "result": [
+                    {
+                        "update_id": 77,
+                        "message": {
+                            "text": "hello from telegram",
+                            "chat": { "id": 12345 }
+                        }
+                    }
+                ]
+            }"#;
+        let parsed: TelegramApiResponse<Vec<TelegramUpdate>> = match serde_json::from_str(json) {
+            Ok(value) => value,
+            Err(err) => panic!("telegram parse failed: {err}"),
+        };
+
+        assert!(parsed.ok);
+        assert_eq!(parsed.result.len(), 1);
+        let update = &parsed.result[0];
+        assert_eq!(update.update_id, 77);
+        let message = match &update.message {
+            Some(value) => value,
+            None => panic!("message missing"),
+        };
+        assert_eq!(message.chat.id, 12345);
+        assert_eq!(message.text.as_deref(), Some("hello from telegram"));
+    }
+
+    #[test]
+    fn telegram_update_json_parses_pdf_document_and_caption() {
+        let json = r#"{
+                "ok": true,
+                "result": [{
+                    "update_id": 78,
+                    "message": {
+                        "caption": "Summarize this draft",
+                        "document": {
+                            "file_id": "telegram-file-id",
+                            "file_name": "thesis.tex",
+                            "mime_type": "application/x-tex",
+                            "file_size": 321
+                        },
+                        "chat": { "id": 12345 }
+                    }
+                }]
+            }"#;
+        let parsed: TelegramApiResponse<Vec<TelegramUpdate>> =
+            serde_json::from_str(json).expect("parse document update");
+        let message = parsed.result[0].message.as_ref().expect("message");
+        let document = message.document.as_ref().expect("document");
+        assert_eq!(message.caption.as_deref(), Some("Summarize this draft"));
+        assert_eq!(document.file_name.as_deref(), Some("thesis.tex"));
+        assert_eq!(document.mime_type.as_deref(), Some("application/x-tex"));
+        assert_eq!(document.file_size, Some(321));
     }
 }

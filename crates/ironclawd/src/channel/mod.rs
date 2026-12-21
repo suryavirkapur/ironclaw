@@ -4,14 +4,23 @@ pub(crate) mod whatsapp;
 
 pub(crate) use session::{channel_transcript_path, split_channel_chunks, Session};
 
-use crate::llm_client::ConversationMessage;
-use crate::{
-    allowed_tools_for_agent, execute_and_respond_host_tool, execute_memory_command,
-    handle_guest_job_trigger, is_transport_failure, maybe_summarize_session, now_ms,
-    open_memory_db, parse_memory_command, run_host_turn, send_agent_control,
-    validate_inbound_upload_within, AppState, IronclawError, RuntimeExecutionMode,
+use crate::gateway::{enforce_rate_limit, ensure_channel_allowed};
+use crate::host_planner::{run_host_turn, HostReactionContext};
+use crate::host_runtime::{
+    allowed_tools_for_agent, create_channel_session_transport, is_transport_failure,
 };
+use crate::host_tools_impl::{
+    execute_and_respond_host_tool, mcp_confirmation_response_for_user_message,
+};
+use crate::llm_client::ConversationMessage;
+use crate::state::{personal_assistant_agent, AppState, IronclawError, RuntimeExecutionMode};
+use crate::storage::{
+    execute_memory_command, now_ms, open_memory_db, parse_memory_command,
+    validate_inbound_upload_within, MAX_INBOUND_FILE_BYTES,
+};
+use crate::vm::{handle_guest_job_trigger, send_agent_control};
 use common::proto::ironclaw::{agent_control, message_envelope, MessageEnvelope, UploadedFile};
+use memory::maybe_summarize_session;
 use std::collections::{HashMap, VecDeque};
 use tokio::sync::watch;
 
@@ -52,7 +61,7 @@ pub(crate) trait Channel: Send + Sync {
     }
 
     fn max_upload_bytes(&self) -> u64 {
-        crate::MAX_INBOUND_FILE_BYTES as u64
+        MAX_INBOUND_FILE_BYTES as u64
     }
 
     async fn recv(&mut self) -> Option<IncomingMessage>;
@@ -187,7 +196,7 @@ pub(crate) async fn run_channel_loop<C>(
 where
     C: Channel,
 {
-    if let Err(err) = crate::ensure_channel_allowed(&state, channel.name()) {
+    if let Err(err) = ensure_channel_allowed(&state, channel.name()) {
         tracing::warn!(
             "{} channel disabled by security policy: {err}",
             channel.name()
@@ -298,8 +307,7 @@ where
             .upload
             .as_ref()
             .map_or(0, |file| file.data.len() as u64);
-        if let Err(err) =
-            crate::enforce_rate_limit(&state, &session.user_id, channel.name(), request_cost)
+        if let Err(err) = enforce_rate_limit(&state, &session.user_id, channel.name(), request_cost)
         {
             tracing::warn!(
                 "rate limit hit user_id={} channel={} err={}",
@@ -664,7 +672,7 @@ async fn handle_channel_text<C: Channel>(
     // A `YES <code>` reply from the user releases a parked side-effecting MCP
     // action. Only this ingress path may consume codes; model and tool output
     // never reach it.
-    if let Some(output) = crate::mcp_confirmation_response_for_user_message(
+    if let Some(output) = mcp_confirmation_response_for_user_message(
         state,
         &session.user_id,
         &incoming_user_text(incoming),
@@ -796,7 +804,7 @@ async fn handle_channel_text_once<C: Channel>(
         if let Some(guidance) = channel.turn_guidance(incoming) {
             turn_text = format!("{turn_text}\n\n{guidance}");
         }
-        let reaction_ctx = crate::HostReactionContext {
+        let reaction_ctx = HostReactionContext {
             channel,
             conversation_id: &session.conversation_id,
             default_reply: incoming.reply.as_ref(),
@@ -930,7 +938,7 @@ pub(crate) fn stage_host_upload(
 ) -> Result<StagedHostUpload, IronclawError> {
     use std::io::Write;
 
-    validate_inbound_upload_within(upload, max_bytes.min(crate::MAX_INBOUND_FILE_BYTES as u64))?;
+    validate_inbound_upload_within(upload, max_bytes.min(MAX_INBOUND_FILE_BYTES as u64))?;
     let filename = sanitize_host_upload_filename(&upload.filename)?;
     let upload_dir = workspace_root.join(HOST_UPLOAD_DIR);
     std::fs::create_dir_all(&upload_dir)
@@ -1033,7 +1041,7 @@ pub(crate) async fn ensure_channel_session_transport(
         return Ok(());
     }
     session.transport = Some(
-        crate::create_channel_session_transport(
+        create_channel_session_transport(
             state,
             source,
             &session.user_id,
@@ -1215,7 +1223,7 @@ fn owner_delivery_conversation<C: Channel + ?Sized>(
     {
         return None;
     }
-    let owner = crate::personal_assistant_agent(&state.host_config);
+    let owner = personal_assistant_agent(&state.host_config);
     // Deliver where the owner last wrote from (e.g. their personal number
     // rather than the linked account's own "message yourself" chat). Ties and
     // never-used chats fall back to a stable conversation-id order.
@@ -1550,8 +1558,8 @@ pub(crate) fn channel_firecracker_requirement_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AppState;
     use common::transport::Transport;
+    use AppState;
 
     struct MockChannel;
 
@@ -2166,7 +2174,7 @@ mod tests {
         .expect("write legacy transcript");
         let mut config = common::config::HostConfig::default_for_local(users_root);
         config.execution_mode = common::config::HostExecutionMode::HostOnly;
-        let state = crate::AppState::new(config).expect("app state");
+        let state = AppState::new(config).expect("app state");
         let channel = RecordingChannel {
             legacy_transcript: Some(legacy_path),
             ..RecordingChannel::default()
@@ -2214,7 +2222,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let mut config = common::config::HostConfig::default_for_local(temp.path().join("users"));
         config.execution_mode = common::config::HostExecutionMode::HostOnly;
-        let state = crate::AppState::new(config).expect("app state");
+        let state = AppState::new(config).expect("app state");
         let (host, mut guest) = common::transport::LocalTransport::pair(16);
         let mut session = Session::load(
             "conversation",
@@ -2308,7 +2316,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let mut config = common::config::HostConfig::default_for_local(temp.path().join("users"));
         config.execution_mode = common::config::HostExecutionMode::HostOnly;
-        let state = crate::AppState::new(config).expect("app state");
+        let state = AppState::new(config).expect("app state");
         let (host, mut guest) = common::transport::LocalTransport::pair(16);
         let mut session = Session::load(
             "conversation",
@@ -2439,7 +2447,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let mut config = common::config::HostConfig::default_for_local(temp.path().join("users"));
         config.execution_mode = common::config::HostExecutionMode::HostOnly;
-        let state = crate::AppState::new(config).expect("app state");
+        let state = AppState::new(config).expect("app state");
         let (host, guest) = common::transport::LocalTransport::pair(16);
         drop(guest);
         let mut session = Session::load(
@@ -2471,7 +2479,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let mut config = common::config::HostConfig::default_for_local(temp.path().join("users"));
         config.execution_mode = common::config::HostExecutionMode::HostOnly;
-        let state = crate::AppState::new(config).expect("app state");
+        let state = AppState::new(config).expect("app state");
         let mut session = Session::load(
             "conversation",
             "owner",
@@ -2505,7 +2513,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let mut config = common::config::HostConfig::default_for_local(temp.path().join("users"));
         config.execution_mode = common::config::HostExecutionMode::HostOnly;
-        let state = crate::AppState::new(config).expect("app state");
+        let state = AppState::new(config).expect("app state");
         let (host, mut guest) = common::transport::LocalTransport::pair(16);
         let mut session = Session::load(
             "conversation",

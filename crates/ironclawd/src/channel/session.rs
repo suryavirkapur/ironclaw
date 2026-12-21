@@ -1,5 +1,5 @@
 use crate::llm_client::ConversationMessage;
-use crate::IronclawError;
+use crate::state::IronclawError;
 use serde::{Deserialize, Serialize};
 use std::path::{Path as StdPath, PathBuf};
 
@@ -223,5 +223,45 @@ mod tests {
         }
         assert_eq!(transcript.messages.len(), 100);
         assert_eq!(transcript.messages[0].text, "message 20");
+    }
+}
+
+#[cfg(test)]
+mod main_tests {
+    use super::*;
+
+    #[test]
+    fn telegram_chunks_split_large_text() {
+        let text = "x".repeat(9000);
+        let chunks = split_channel_chunks(&text, 4096);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].chars().count(), 4096);
+        assert_eq!(chunks[1].chars().count(), 4096);
+        assert_eq!(chunks[2].chars().count(), 808);
+    }
+
+    #[test]
+    fn telegram_chunks_prefer_line_boundaries() {
+        let chunks = split_channel_chunks("first line\nsecond line\nthird", 13);
+        assert_eq!(chunks, vec!["first line\n", "second line\n", "third"]);
+    }
+
+    #[test]
+    fn telegram_transcript_keeps_last_fifty_turns() {
+        let mut transcript = ChannelTranscript::default();
+        for idx in 0..60u64 {
+            transcript.push("user", &format!("u{idx}"), idx);
+            transcript.push("assistant", &format!("a{idx}"), idx);
+        }
+        let max_messages = CHANNEL_TRANSCRIPT_MAX_TURNS * 2;
+        assert_eq!(transcript.messages.len(), max_messages);
+        assert_eq!(
+            transcript.messages.first().map(|m| m.text.clone()),
+            Some("u10".to_string())
+        );
+        assert_eq!(
+            transcript.messages.last().map(|m| m.text.clone()),
+            Some("a59".to_string())
+        );
     }
 }

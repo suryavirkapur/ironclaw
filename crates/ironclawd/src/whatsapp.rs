@@ -4,7 +4,8 @@
 //! messages through a tokio mpsc channel to the channel processing loop.
 
 use crate::channel::ReplyReference;
-use crate::{IronclawError, MAX_INBOUND_FILE_BYTES};
+use crate::state::IronclawError;
+use crate::storage::MAX_INBOUND_FILE_BYTES;
 use common::config::{HostWhatsAppConfig, HostWhatsAppTranscriptionConfig};
 use common::proto::ironclaw::{Artifact, UploadedFile};
 use std::collections::VecDeque;

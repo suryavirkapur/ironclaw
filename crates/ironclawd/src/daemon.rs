@@ -1,5 +1,5 @@
 use crate::oauth::AuthConnectCommand;
-use crate::IronclawError;
+use crate::state::IronclawError;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default)]
