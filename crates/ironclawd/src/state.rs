@@ -12,13 +12,15 @@ use crate::llm_client::LlmClient;
 use crate::soul_guard::soul_guard_db_path;
 use crate::storage::{guest_config_path, now_ms, security_db_path};
 use crate::{
-    assistant, confirmations, followups, mcp, oauth, owner_notifications, permissions, routines,
-    whatsapp_cloud,
+    assistant, confirmations, followups, mcp, mcp_admin, oauth, owner_notifications, permissions,
+    routines, settings, whatsapp_cloud,
 };
 
 #[derive(Clone)]
 pub(crate) struct AppState {
+    /// Snapshot of the live config; see [`AppState::refresh_settings`].
     pub(crate) host_config: Arc<HostConfig>,
+    pub(crate) settings: Arc<settings::LiveSettings>,
     pub(crate) llm_client: Arc<LlmClient>,
     pub(crate) vm_manager: Arc<dyn VmManager>,
     pub(crate) guest_config_path: Arc<PathBuf>,
@@ -35,6 +37,7 @@ pub(crate) struct AppState {
     pub(crate) control_plane_authorizer: Arc<security::ControlPlaneAuthorizer>,
     pub(crate) ws_tickets: Arc<std::sync::Mutex<HashMap<String, WsTicketRecord>>>,
     pub(crate) mcp_gateway: Arc<mcp::McpGateway>,
+    pub(crate) mcp_sign_ins: Arc<mcp_admin::SignIns>,
     pub(crate) pending_mcp_actions: Arc<confirmations::PendingActionStore>,
     pub(crate) routine_store: Arc<routines::RoutineStore>,
     pub(crate) followup_store: Arc<followups::FollowupStore>,
@@ -47,7 +50,17 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
+    #[cfg(test)]
     pub(crate) fn new(config: HostConfig) -> Result<Self, IronclawError> {
+        Self::with_config_path(config, None)
+    }
+
+    /// `config_path` is the file `config` was loaded from; settings changes
+    /// are written back to it.
+    pub(crate) fn with_config_path(
+        config: HostConfig,
+        config_path: Option<PathBuf>,
+    ) -> Result<Self, IronclawError> {
         assistant::validate_assistant_config(&config)
             .map_err(|err| IronclawError::new(format!("assistant config invalid: {err}")))?;
         let control_plane_authorizer = build_control_plane_authorizer(&config)?;
@@ -77,6 +90,7 @@ impl AppState {
             )
             .map_err(|err| IronclawError::new(format!("MCP gateway init failed: {err}")))?,
         );
+        let mcp_sign_ins = Arc::new(mcp_admin::SignIns::new().map_err(IronclawError::new)?);
         let pending_action_path = config
             .credentials
             .store
@@ -192,8 +206,15 @@ impl AppState {
             })?,
         );
         let whatsapp_cloud = whatsapp_cloud::WhatsAppCloudRuntime::from_config(&config)?;
+        let host_config = Arc::new(config);
+        let settings = Arc::new(settings::LiveSettings::new(
+            config_path,
+            host_config.clone(),
+            llm_client.clone(),
+        ));
         Ok(Self {
-            host_config: Arc::new(config),
+            host_config,
+            settings,
             llm_client,
             vm_manager,
             guest_config_path,
@@ -210,6 +231,7 @@ impl AppState {
             control_plane_authorizer: Arc::new(control_plane_authorizer),
             ws_tickets: Arc::new(std::sync::Mutex::new(HashMap::new())),
             mcp_gateway,
+            mcp_sign_ins,
             pending_mcp_actions,
             routine_store,
             followup_store,
@@ -218,6 +240,19 @@ impl AppState {
             whatsapp_cloud,
             owner_last_seen_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
+    }
+
+    /// Pick up settings changed since this snapshot was taken. Long-running
+    /// loops call it between messages or ticks, so one turn always sees one
+    /// consistent config. Returns whether anything changed.
+    pub(crate) fn refresh_settings(&mut self) -> bool {
+        let live = self.settings.snapshot();
+        if Arc::ptr_eq(&live.config, &self.host_config) {
+            return false;
+        }
+        self.host_config = live.config;
+        self.llm_client = live.llm;
+        true
     }
 
     pub(crate) fn idle_timeout_duration(&self) -> std::time::Duration {

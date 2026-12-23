@@ -138,6 +138,12 @@ pub(crate) trait Channel: Send + Sync {
         "owner".to_string()
     }
 
+    /// The chat proactive owner messages belong in, when the channel knows
+    /// one. `None` falls back to wherever the owner last wrote.
+    async fn home_conversation(&self, _state: &AppState) -> Option<String> {
+        None
+    }
+
     async fn seed_conversation_ids(&self, _state: &AppState) -> Vec<String> {
         Vec::new()
     }
@@ -188,7 +194,7 @@ fn channel_guest_transport_supported(state: &AppState) -> bool {
 }
 
 pub(crate) async fn run_channel_loop<C>(
-    state: AppState,
+    mut state: AppState,
     mut channel: C,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), IronclawError>
@@ -247,6 +253,7 @@ where
                     None => break,
                 },
                 _ = background_tick.tick() => {
+                    pick_up_settings(&mut state, &channel, &mut sessions);
                     if let Err(err) = drain_channel_background_events(&channel, &state, &mut sessions).await {
                         tracing::warn!("{} background event drain failed: {err}", channel.name());
                     }
@@ -271,6 +278,7 @@ where
             continue;
         }
         let incoming = gather_burst(&mut channel, first, &mut deferred).await;
+        pick_up_settings(&mut state, &channel, &mut sessions);
         if !sessions.contains_key(&incoming.conversation_id) {
             match load_channel_session(&state, &channel, &incoming.conversation_id) {
                 Ok(session) => {
@@ -546,7 +554,22 @@ async fn gather_burst<C: Channel>(
     current
 }
 
-fn load_channel_session<C: Channel>(
+/// Use the newest settings from here on. A chat whose identity changed with
+/// them (say, a number that is no longer the owner's) must not keep its old
+/// session and the access that came with it.
+fn pick_up_settings<C: Channel>(
+    state: &mut AppState,
+    channel: &C,
+    sessions: &mut HashMap<String, Session>,
+) {
+    if state.refresh_settings() {
+        sessions.retain(|conversation_id, session| {
+            channel.initial_user_id(state, conversation_id) == session.user_id
+        });
+    }
+}
+
+fn load_channel_session<C: Channel + ?Sized>(
     state: &AppState,
     channel: &C,
     conversation_id: &str,
@@ -803,6 +826,16 @@ async fn handle_channel_text_once<C: Channel>(
             host_allowed_tools.push("whatsapp_react".to_string());
         }
         host_allowed_tools.push("publish_artifact".to_string());
+        // Only the owner, in person: routines, check-ins and groups read text
+        // written by others and must not be able to reconfigure the assistant.
+        if incoming.group_addressed.is_none()
+            && crate::host_planner::is_owner_assistant_identity(
+                &state.host_config,
+                &session.user_id,
+            )
+        {
+            host_allowed_tools.extend(crate::settings_tools::available(state));
+        }
         let mut turn_text = incoming_agent_text(incoming);
         if let Some(upload) = incoming.upload.as_ref() {
             let staged = host_workspace_root(&session.user_id)
@@ -1244,14 +1277,17 @@ fn owner_delivery_channel_selected(
     }
 }
 
+fn owner_delivery_enabled(state: &AppState, channel_name: &str) -> bool {
+    state.host_config.assistant.owner_features_configured()
+        && owner_delivery_channel_selected(&state.host_config, channel_name)
+}
+
 fn owner_delivery_conversation<C: Channel + ?Sized>(
     channel: &C,
     state: &AppState,
     sessions: &HashMap<String, Session>,
 ) -> Option<String> {
-    if !state.host_config.assistant.owner_features_configured()
-        || !owner_delivery_channel_selected(&state.host_config, channel.name())
-    {
+    if !owner_delivery_enabled(state, channel.name()) {
         return None;
     }
     let owner = personal_assistant_agent(&state.host_config);
@@ -1266,6 +1302,48 @@ fn owner_delivery_conversation<C: Channel + ?Sized>(
             right_ms.cmp(left_ms).then_with(|| left_id.cmp(right_id))
         })
         .map(|(_, conversation_id)| conversation_id.clone())
+}
+
+/// Where to deliver waiting owner notifications, if there are any. The home
+/// chat wins and is opened if needed; the owner need not have written there
+/// since the last restart.
+async fn owner_delivery_target<C: Channel + ?Sized>(
+    channel: &C,
+    state: &AppState,
+    sessions: &mut HashMap<String, Session>,
+) -> Option<String> {
+    let fallback = owner_delivery_conversation(channel, state, sessions);
+    if !owner_delivery_enabled(state, channel.name())
+        || state
+            .owner_notifications
+            .pending()
+            .is_ok_and(|pending| pending.is_empty())
+    {
+        return None;
+    }
+    let Some(home) = channel.home_conversation(state).await else {
+        return fallback;
+    };
+    if !sessions.contains_key(&home) {
+        match load_channel_session(state, channel, &home) {
+            Ok(session) => {
+                sessions.insert(home.clone(), session);
+            }
+            Err(err) => {
+                tracing::warn!("{} home chat could not be opened: {err}", channel.name());
+                return fallback;
+            }
+        }
+    }
+    let owner = personal_assistant_agent(&state.host_config);
+    if sessions
+        .get(&home)
+        .is_some_and(|chat| chat.user_id == owner)
+    {
+        Some(home)
+    } else {
+        fallback
+    }
 }
 
 fn owner_last_activity_ms(session: &Session) -> u64 {
@@ -1318,7 +1396,7 @@ async fn drain_channel_background_events<C: Channel + ?Sized>(
     state: &AppState,
     sessions: &mut HashMap<String, Session>,
 ) -> Result<(), IronclawError> {
-    if let Some(conversation_id) = owner_delivery_conversation(channel, state, sessions) {
+    if let Some(conversation_id) = owner_delivery_target(channel, state, sessions).await {
         if let Some(session) = sessions.get_mut(&conversation_id) {
             // Owner delivery is durable and retried on later ticks. Do not let a
             // transient owner-channel failure starve ordinary guest background

@@ -4,8 +4,10 @@
 //! messages through a tokio mpsc channel to the channel processing loop.
 
 use crate::channel::ReplyReference;
+use crate::settings::LiveSettings;
 use crate::state::IronclawError;
 use crate::storage::MAX_INBOUND_FILE_BYTES;
+use crate::whatsapp_contacts::{Contact, ContactBook};
 use common::config::{HostWhatsAppConfig, HostWhatsAppTranscriptionConfig};
 use common::proto::ironclaw::{Artifact, UploadedFile};
 use std::collections::VecDeque;
@@ -42,8 +44,9 @@ pub struct IncomingWhatsAppMessage {
     pub quoted_text: Option<String>,
     /// Representation of this incoming message to embed when the bot quote-replies to it.
     pub quote_text: Option<String>,
-    /// Direct message from one of `whatsapp.owner_numbers`.
-    pub from_owner: bool,
+    /// Phone number and LID of the other person in a direct chat; empty for
+    /// groups and the self-chat.
+    pub peer_ids: Vec<String>,
     /// Structured details when the inbound message is an emoji reaction.
     pub reaction: Option<WhatsAppReactionInfo>,
     /// Set for group messages: who wrote it and whether it was aimed at the bot.
@@ -120,6 +123,7 @@ pub struct WhatsAppConnection {
     /// Becomes true when the client has stopped for good: logged out, replaced
     /// by another session, or crashed. Ordinary drops reconnect by themselves.
     pub stopped: watch::Receiver<bool>,
+    pub contacts: Arc<ContactBook>,
 }
 
 /// Start the WhatsApp bot and return the running session.
@@ -128,6 +132,7 @@ pub struct WhatsAppConnection {
 /// Subsequent runs restore the session from the SQLite database.
 pub async fn start_whatsapp_bot(
     config: &HostWhatsAppConfig,
+    settings: Arc<LiveSettings>,
 ) -> Result<WhatsAppConnection, IronclawError> {
     if !config.auth_method.eq_ignore_ascii_case("md5") {
         return Err(IronclawError::new(format!(
@@ -169,7 +174,12 @@ pub async fn start_whatsapp_bot(
 
     let event_tx = tx.clone();
     let auth_event_tx = auth_tx.clone();
-    let filter_config = config.clone();
+    let contacts = Arc::new(ContactBook::open(if db_path == session_dir {
+        session_dir.with_extension("contacts.json")
+    } else {
+        session_dir.join("contacts.json")
+    }));
+    let event_contacts = contacts.clone();
     let event_transcriber = WhatsAppTranscriber::from_config(&config.transcription);
     let qr_file = if db_path == session_dir {
         session_dir
@@ -201,7 +211,8 @@ pub async fn start_whatsapp_bot(
         .on_event(move |event, client| {
             let tx = event_tx.clone();
             let auth_tx = auth_event_tx.clone();
-            let filter_config = filter_config.clone();
+            let settings = settings.clone();
+            let contacts = event_contacts.clone();
             let qr_file = qr_file.clone();
             let code_file = code_file.clone();
             let transcriber = event_transcriber.clone();
@@ -286,12 +297,17 @@ pub async fn start_whatsapp_bot(
                         let _ = auth_tx.send(AuthState::Connected);
                         tracing::info!("whatsapp: connected");
                     }
+                    Event::ContactUpdate(update) => contacts.learn(contact_from_update(update)),
                     Event::Messages(batch) => {
+                        // Who may write is decided per message, so changes
+                        // apply without reconnecting.
+                        let config = settings.config();
                         for inbound in batch.iter() {
+                            learn_push_name(&contacts, &inbound.info);
                             handle_incoming_message(
                                 &client,
                                 &tx,
-                                &filter_config,
+                                &config.whatsapp,
                                 transcriber.as_ref(),
                                 &inbound.message,
                                 &inbound.info,
@@ -368,11 +384,82 @@ pub async fn start_whatsapp_bot(
         }
     }
 
+    spawn_contact_upkeep(client.clone(), contacts.clone());
     Ok(WhatsAppConnection {
         client,
         messages: rx,
         stopped,
+        contacts,
     })
+}
+
+fn contact_from_update(update: &wacore::types::events::ContactUpdate) -> Contact {
+    let text = |value: &Option<String>| value.clone().unwrap_or_default();
+    let action = &update.action;
+    let mut contact = Contact {
+        name: action
+            .full_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| text(&action.first_name)),
+        push_name: String::new(),
+        phone: text(&action.pn_jid),
+        lid: text(&action.lid_jid),
+    };
+    let jid = update.jid.to_non_ad().to_string();
+    if update.jid.server.is_lid_family() {
+        contact.lid = jid;
+    } else {
+        contact.phone = jid;
+    }
+    contact
+}
+
+fn learn_push_name(contacts: &ContactBook, info: &MessageInfo) {
+    let mut contact = Contact {
+        push_name: info.push_name.to_string(),
+        ..Default::default()
+    };
+    if info.source.is_from_me || info.source.is_group || info.source.chat.is_group() {
+        return;
+    }
+    for jid in [Some(&info.source.sender), info.source.sender_alt.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if jid.server.is_lid_family() {
+            contact.lid = jid.user_base().to_string();
+        } else {
+            contact.phone = jid.user_base().to_string();
+        }
+    }
+    contacts.learn(contact);
+}
+
+/// Load the address book once, then keep the saved copy current.
+fn spawn_contact_upkeep(client: Arc<Client>, contacts: Arc<ContactBook>) {
+    tokio::spawn(async move {
+        if contacts.needs_sync() {
+            // Address-book names live in this collection. Only a snapshot
+            // replays entries the client has already seen.
+            match client
+                .resync_app_state(
+                    [whatsapp_rust::WAPatchName::CriticalUnblockLow],
+                    whatsapp_rust::AppStateResyncMode::Snapshot,
+                )
+                .await
+            {
+                Ok(report) if report.all_synced() => contacts.mark_synced(),
+                Ok(_) => tracing::warn!("whatsapp contact names only partly loaded"),
+                Err(err) => tracing::warn!("loading whatsapp contact names failed: {err}"),
+            }
+        }
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+        loop {
+            tick.tick().await;
+            contacts.save_if_changed();
+        }
+    });
 }
 
 fn group_turn(
@@ -430,7 +517,7 @@ async fn handle_incoming_message(
             upload: None,
             quoted_text: None,
             quote_text: None,
-            from_owner: is_owner_sender(filter_config, info),
+            peer_ids: direct_peer_ids(info),
             reaction: Some(reaction),
             group: group_turn(msg, info, own_pn.as_ref(), own_lid.as_ref()),
         };
@@ -530,7 +617,7 @@ async fn handle_incoming_message(
         upload,
         quoted_text,
         quote_text,
-        from_owner: is_owner_sender(filter_config, info),
+        peer_ids: direct_peer_ids(info),
         reaction: None,
         group,
     };
@@ -1026,7 +1113,9 @@ pub fn admit_message(
             );
             return None;
         }
-        if config.effective_group_replies() == common::config::WhatsAppGroupReplies::Mention {
+        if config.group_replies_for(&chat.to_non_ad().to_string())
+            == common::config::WhatsAppGroupReplies::Mention
+        {
             let context = extract_context_info(msg)?;
             if !context_mentions_or_replies_to_bot(context, own_pn, own_lid) {
                 return None;
@@ -1111,17 +1200,17 @@ pub(crate) fn is_owner_number(config: &HostWhatsAppConfig, user: &str) -> bool {
             .any(|owner| normalize_number(owner) == user)
 }
 
-/// True for a direct (non-group) message sent by one of the owner's other
-/// numbers. Checks both the phone-number and LID forms of the sender.
-pub(crate) fn is_owner_sender(config: &HostWhatsAppConfig, info: &MessageInfo) -> bool {
+/// Phone-number and LID forms of whoever sent a direct message.
+fn direct_peer_ids(info: &MessageInfo) -> Vec<String> {
     let source = &info.source;
     if source.is_from_me || source.is_group || source.chat.is_group() {
-        return false;
+        return Vec::new();
     }
     [Some(&source.sender), source.sender_alt.as_ref()]
         .into_iter()
         .flatten()
-        .any(|jid| is_owner_number(config, jid.user_base()))
+        .map(|jid| jid.user_base().to_string())
+        .collect()
 }
 
 pub(crate) fn is_allowlisted(config: &HostWhatsAppConfig, user: &str) -> bool {
@@ -1898,7 +1987,8 @@ mod tests {
             ),
             Some("447700900123@s.whatsapp.net".to_string())
         );
-        assert!(is_owner_sender(&config, &owner_dm));
+        assert_eq!(direct_peer_ids(&owner_dm), ["447700900123"]);
+        assert!(is_owner_number(&config, "447700900123"));
 
         let stranger = info(
             "15551234567@s.whatsapp.net",
@@ -1906,7 +1996,7 @@ mod tests {
             false,
             false,
         );
-        assert!(!is_owner_sender(&config, &stranger));
+        assert!(!is_owner_number(&config, &direct_peer_ids(&stranger)[0]));
         assert_eq!(
             admit_message(
                 &config,

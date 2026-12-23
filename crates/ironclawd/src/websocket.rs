@@ -37,10 +37,11 @@ pub(crate) struct WsQuery {
 
 pub(crate) async fn ws_handler(
     ws: WebSocketUpgrade,
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<WsQuery>,
 ) -> Response {
+    state.refresh_settings();
     if state.local_guest || state.execution_mode == RuntimeExecutionMode::HostOnly {
         tracing::warn!("websocket denied: Firecracker guest execution is required");
         return (

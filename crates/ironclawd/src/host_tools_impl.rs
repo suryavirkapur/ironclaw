@@ -157,6 +157,12 @@ pub(crate) async fn execute_requested_host_tool(
             },
             Err(err) => Err(err),
         }
+    } else if request.tool == "mcp_tools" {
+        if host_allowed_tools.iter().any(|tool| tool == "mcp_tools") {
+            crate::mcp_admin::describe_tools(state, user_id, &request.input).await
+        } else {
+            Err("tool not allowed: mcp_tools".to_string())
+        }
     } else if request.tool == "delegate_task" {
         match active_task_id {
             Some(parent_task_id) => {
@@ -499,6 +505,9 @@ pub(crate) async fn mcp_confirmation_response_for_user_message(
         mcp_confirm::ConfirmationIngressResult::Rejected(message)
         | mcp_confirm::ConfirmationIngressResult::Executed(message)
         | mcp_confirm::ConfirmationIngressResult::ExecutionFailed(message) => Some(message),
+        mcp_confirm::ConfirmationIngressResult::Settings(action) => {
+            Some(crate::settings_tools::execute_approved(state, &action).await)
+        }
     })
 }
 

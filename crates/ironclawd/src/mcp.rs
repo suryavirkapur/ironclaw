@@ -1,11 +1,17 @@
 use crate::oauth::CredentialBroker;
 use common::config::{HostAssistantConfig, HostFarmConfig, HostMcpGrant};
 use farm::FarmRegistry;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
+
+/// Offered to servers that are not configured yet; they may answer with an
+/// older version, which is then used from there on.
+const PROTOCOL_VERSION: &str = "2025-06-18";
+/// Safety stop for servers whose tool list never ends.
+const MAX_TOOL_PAGES: usize = 50;
 
 type McpSessionKey = (String, String);
 type McpSessionCache = HashMap<McpSessionKey, Option<String>>;
@@ -15,7 +21,8 @@ pub struct McpGateway {
     client: reqwest::Client,
     registry: Arc<RwLock<FarmRegistry>>,
     config: Arc<HostFarmConfig>,
-    assistant: Arc<HostAssistantConfig>,
+    /// The owner's own MCP servers. Replaced when they add or change one.
+    personal: Arc<RwLock<Arc<Vec<HostMcpGrant>>>>,
     personal_agent_id: String,
     credential_broker: CredentialBroker,
     sessions: Arc<Mutex<McpSessionCache>>,
@@ -57,6 +64,19 @@ impl ResolvedMcpServer {
             protocol_version: server.protocol_version.clone(),
             credential: server.credential.clone(),
             tools: server.tools.clone(),
+            confirm: Vec::new(),
+        }
+    }
+
+    /// A server that is not configured yet.
+    fn candidate(url: &str) -> Self {
+        Self {
+            source: McpGrantSource::Personal,
+            id: String::new(),
+            server: url.to_string(),
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            credential: None,
+            tools: Vec::new(),
             confirm: Vec::new(),
         }
     }
@@ -122,14 +142,50 @@ struct McpPostSuccess {
 
 #[derive(Debug)]
 enum McpPostError {
-    Unauthorized,
+    /// 401, with the `WWW-Authenticate` header if there was one.
+    Unauthorized(Option<String>),
+    /// 404 for a request in a session: the server has forgotten it.
+    SessionGone,
     Other(String),
+}
+
+/// A tool as its server describes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpTool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+    /// The server says the tool changes nothing.
+    pub read_only: bool,
+}
+
+#[derive(Debug)]
+pub struct DiscoveredServer {
+    pub protocol_version: String,
+    pub tools: Vec<McpTool>,
+}
+
+#[derive(Debug)]
+pub enum DiscoverError {
+    /// The server wants a sign-in; carries its `WWW-Authenticate` header.
+    SignInNeeded(Option<String>),
+    Failed(String),
+}
+
+impl From<McpPostError> for DiscoverError {
+    fn from(err: McpPostError) -> Self {
+        match err {
+            McpPostError::Unauthorized(challenge) => Self::SignInNeeded(challenge),
+            other => Self::Failed(other.into_message()),
+        }
+    }
 }
 
 impl McpPostError {
     fn into_message(self) -> String {
         match self {
-            Self::Unauthorized => "MCP server returned 401 UNAUTHORIZED".to_string(),
+            Self::Unauthorized(_) => "MCP server returned 401 UNAUTHORIZED; if this keeps happening the owner has to sign in to it again".to_string(),
+            Self::SessionGone => "MCP server dropped the session".to_string(),
             Self::Other(message) => message,
         }
     }
@@ -167,22 +223,41 @@ impl McpGateway {
             client,
             registry,
             config: Arc::new(config),
-            assistant: Arc::new(assistant),
+            personal: Arc::new(RwLock::new(Arc::new(assistant.mcp))),
             personal_agent_id,
             credential_broker,
             sessions: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    pub fn has_personal_grants(&self, subject: &str) -> bool {
-        subject == self.personal_agent_id && !self.assistant.mcp.is_empty()
+    fn personal(&self) -> Arc<Vec<HostMcpGrant>> {
+        self.personal
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
     }
 
-    pub fn personal_grants_for(&self, subject: &str) -> &[HostMcpGrant] {
+    /// Swap in changed servers. Sessions are dropped with them: they may
+    /// belong to another server or sign-in now.
+    pub async fn set_personal_grants(&self, grants: Vec<HostMcpGrant>) {
+        let grants = Arc::new(grants);
+        *self.personal.write().unwrap_or_else(|err| err.into_inner()) = grants;
+        self.sessions.lock().await.clear();
+    }
+
+    pub fn credentials(&self) -> &CredentialBroker {
+        &self.credential_broker
+    }
+
+    pub fn has_personal_grants(&self, subject: &str) -> bool {
+        subject == self.personal_agent_id && !self.personal().is_empty()
+    }
+
+    pub fn personal_grants_for(&self, subject: &str) -> Arc<Vec<HostMcpGrant>> {
         if subject == self.personal_agent_id {
-            self.assistant.mcp.as_slice()
+            self.personal()
         } else {
-            &[]
+            Arc::default()
         }
     }
 
@@ -211,29 +286,133 @@ impl McpGateway {
         request_id: &str,
     ) -> Result<Value, String> {
         let server = self.resolve_access_for_tool(subject, server_id, tool)?;
-        let mut auth = self.resolve_auth(&server).await?;
-        let session = self
-            .ensure_session(subject, &server, &mut auth, request_id)
+        self.request(
+            subject,
+            &server,
+            "tools/call",
+            json!({"name": tool, "arguments": arguments}),
+            request_id,
+        )
+        .await
+    }
+
+    /// What the tools `subject` may use on a server do and take.
+    pub async fn describe_tools(
+        &self,
+        subject: &str,
+        server_id: &str,
+    ) -> Result<Vec<McpTool>, String> {
+        let server = self.resolve_access(subject, server_id)?;
+        let mut tools = Vec::new();
+        let mut cursor = None;
+        for page in 0..MAX_TOOL_PAGES {
+            let result = self
+                .request(
+                    subject,
+                    &server,
+                    "tools/list",
+                    list_tools_params(cursor.as_deref()),
+                    &format!("tools-{page}"),
+                )
+                .await?;
+            cursor = take_tool_page(&result, &mut tools);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        tools.retain(|tool| server.tools.contains(&tool.name));
+        Ok(tools)
+    }
+
+    /// Say hello to a server that is not configured yet and list its tools.
+    pub async fn discover(
+        &self,
+        url: &str,
+        token: Option<&str>,
+    ) -> Result<DiscoveredServer, DiscoverError> {
+        let mut server = ResolvedMcpServer::candidate(url);
+        let hello = self
+            .post(&server, token, None, initialize_body(&server, "connect"))
             .await?;
-        let response = self
-            .post_authorized(
-                &server,
-                &mut auth,
-                session.as_deref(),
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "method": "tools/call",
-                    "params": {"name": tool, "arguments": arguments}
-                }),
-            )
+        reject_jsonrpc_error(&hello.payload).map_err(DiscoverError::Failed)?;
+        let Some(result) = hello.payload.get("result") else {
+            return Err(DiscoverError::Failed(
+                "the address answered, but not as an MCP server".to_string(),
+            ));
+        };
+        if let Some(version) = result.get("protocolVersion").and_then(Value::as_str) {
+            server.protocol_version = version.to_string();
+        }
+        let session = hello.session.as_deref();
+        self.post(&server, token, session, initialized_body())
             .await?;
-        reject_jsonrpc_error(&response.payload)?;
-        Ok(response
-            .payload
-            .get("result")
-            .cloned()
-            .unwrap_or(Value::Null))
+        let mut tools = Vec::new();
+        let mut cursor = None;
+        for page in 0..MAX_TOOL_PAGES {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": format!("connect-tools-{page}"),
+                "method": "tools/list",
+                "params": list_tools_params(cursor.as_deref()),
+            });
+            let answer = self.post(&server, token, session, body).await?;
+            reject_jsonrpc_error(&answer.payload).map_err(DiscoverError::Failed)?;
+            let result = answer.payload.get("result").unwrap_or(&Value::Null);
+            cursor = take_tool_page(result, &mut tools);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(DiscoveredServer {
+            protocol_version: server.protocol_version,
+            tools,
+        })
+    }
+
+    /// One request in the subject's session. Servers forget sessions when they
+    /// restart, so a request that finds its session gone starts a new one.
+    async fn request(
+        &self,
+        subject: &str,
+        server: &ResolvedMcpServer,
+        method: &str,
+        params: Value,
+        request_id: &str,
+    ) -> Result<Value, String> {
+        let mut auth = self.resolve_auth(server).await?;
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": method,
+            "params": params,
+        });
+        let mut retried = false;
+        loop {
+            let session = self
+                .ensure_session(subject, server, &mut auth, request_id)
+                .await?;
+            match self
+                .post_authorized(server, &mut auth, session.as_deref(), body.clone())
+                .await
+            {
+                Ok(response) => {
+                    reject_jsonrpc_error(&response.payload)?;
+                    return Ok(response
+                        .payload
+                        .get("result")
+                        .cloned()
+                        .unwrap_or(Value::Null));
+                }
+                Err(McpPostError::SessionGone) if !retried => {
+                    retried = true;
+                    self.sessions
+                        .lock()
+                        .await
+                        .remove(&(subject.to_string(), server.id.clone()));
+                }
+                Err(err) => return Err(err.into_message()),
+            }
+        }
     }
 
     fn resolve_access_for_tool(
@@ -268,12 +447,7 @@ impl McpGateway {
             }
         }
         if subject == self.personal_agent_id {
-            if let Some(server) = self
-                .assistant
-                .mcp
-                .iter()
-                .find(|server| server.id == server_id)
-            {
+            if let Some(server) = self.personal().iter().find(|server| server.id == server_id) {
                 return Ok(ResolvedMcpServer::from_personal(server));
             }
         }
@@ -314,7 +488,8 @@ impl McpGateway {
             });
         }
         Err(format!(
-            "MCP credential {credential} is not connected; run `ironclawd auth connect` or configure farm.mcp_credential_env"
+            "MCP credential {credential} is not connected; the owner has to sign in to {} first",
+            server.id
         ))
     }
 
@@ -330,31 +505,14 @@ impl McpGateway {
             return Ok(session);
         }
         let initialize = self
-            .post_authorized(
-                server,
-                auth,
-                None,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": format!("init-{request_id}"),
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": server.protocol_version,
-                        "capabilities": {},
-                        "clientInfo": {"name": "ironclaw", "version": env!("CARGO_PKG_VERSION")}
-                    }
-                }),
-            )
-            .await?;
+            .post_authorized(server, auth, None, initialize_body(server, request_id))
+            .await
+            .map_err(McpPostError::into_message)?;
         reject_jsonrpc_error(&initialize.payload)?;
         let session = initialize.session;
-        self.post_authorized(
-            server,
-            auth,
-            session.as_deref(),
-            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        )
-        .await?;
+        self.post_authorized(server, auth, session.as_deref(), initialized_body())
+            .await
+            .map_err(McpPostError::into_message)?;
         self.sessions.lock().await.insert(key, session.clone());
         Ok(session)
     }
@@ -365,13 +523,13 @@ impl McpGateway {
         auth: &mut McpAuth,
         session: Option<&str>,
         body: Value,
-    ) -> Result<McpPostSuccess, String> {
-        match self.post(server, auth.token(), session, body.clone()).await {
-            Err(McpPostError::Unauthorized) => {}
-            other => return other.map_err(McpPostError::into_message),
-        }
+    ) -> Result<McpPostSuccess, McpPostError> {
+        let challenge = match self.post(server, auth.token(), session, body.clone()).await {
+            Err(McpPostError::Unauthorized(challenge)) => challenge,
+            other => return other,
+        };
         let Some(credential) = auth.oauth_credential() else {
-            return Err("MCP server returned 401 UNAUTHORIZED".to_string());
+            return Err(McpPostError::Unauthorized(challenge));
         };
         // OAuth access tokens are bearer tokens in memory only. On one 401,
         // discard the cached token, mint another from the host-held refresh
@@ -382,10 +540,15 @@ impl McpGateway {
                 .invalidate_if_current(credential, failed_access_token)
                 .await;
         }
-        let Some(access_token) = self.credential_broker.access_token(credential).await? else {
-            return Err(format!(
+        let Some(access_token) = self
+            .credential_broker
+            .access_token(credential)
+            .await
+            .map_err(McpPostError::Other)?
+        else {
+            return Err(McpPostError::Other(format!(
                 "OAuth credential {credential} is no longer connected"
-            ));
+            )));
         };
         if let McpAuth::OAuth {
             access_token: cached,
@@ -394,9 +557,7 @@ impl McpGateway {
         {
             *cached = access_token.clone();
         }
-        self.post(server, Some(&access_token), session, body)
-            .await
-            .map_err(McpPostError::into_message)
+        self.post(server, Some(&access_token), session, body).await
     }
 
     async fn post(
@@ -429,6 +590,11 @@ impl McpGateway {
             .get("MCP-Session-Id")
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
+        let challenge = response
+            .headers()
+            .get(WWW_AUTHENTICATE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         let text = response
             .text()
             .await
@@ -438,7 +604,10 @@ impl McpGateway {
         // or JSON-RPC payload carry that token back into agent context.
         let text = redact_bearer_token(&text, token);
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(McpPostError::Unauthorized);
+            return Err(McpPostError::Unauthorized(challenge));
+        }
+        if status == reqwest::StatusCode::NOT_FOUND && session.is_some() {
+            return Err(McpPostError::SessionGone);
         }
         if !status.is_success() {
             return Err(McpPostError::Other(format!(
@@ -460,6 +629,69 @@ impl McpGateway {
     }
 }
 
+fn initialize_body(server: &ResolvedMcpServer, request_id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": format!("init-{request_id}"),
+        "method": "initialize",
+        "params": {
+            "protocolVersion": server.protocol_version,
+            "capabilities": {},
+            "clientInfo": {"name": "ironclaw", "version": env!("CARGO_PKG_VERSION")}
+        }
+    })
+}
+
+fn initialized_body() -> Value {
+    json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+}
+
+fn list_tools_params(cursor: Option<&str>) -> Value {
+    match cursor {
+        Some(cursor) => json!({"cursor": cursor}),
+        None => json!({}),
+    }
+}
+
+/// Collect one `tools/list` page and return the cursor of the next. Names end
+/// up in the prompt, so anything that is not a plain name is left out.
+fn take_tool_page(result: &Value, tools: &mut Vec<McpTool>) -> Option<String> {
+    for tool in result
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
+        let plain = !name.is_empty()
+            && name.len() <= 128
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':'));
+        if !plain || tools.iter().any(|known| known.name == name) {
+            continue;
+        }
+        tools.push(McpTool {
+            name: name.to_string(),
+            description: tool
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            input_schema: tool.get("inputSchema").cloned().unwrap_or(Value::Null),
+            read_only: tool
+                .pointer("/annotations/readOnlyHint")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        });
+    }
+    result
+        .get("nextCursor")
+        .and_then(Value::as_str)
+        .filter(|cursor| !cursor.is_empty())
+        .map(str::to_string)
+}
+
 fn redact_bearer_token<'a>(text: &'a str, token: Option<&str>) -> std::borrow::Cow<'a, str> {
     match token.filter(|token| !token.is_empty()) {
         Some(token) if text.contains(token) => {
@@ -469,7 +701,7 @@ fn redact_bearer_token<'a>(text: &'a str, token: Option<&str>) -> std::borrow::C
     }
 }
 
-fn validate_assistant_grants(assistant: &HostAssistantConfig) -> Result<(), String> {
+pub(crate) fn validate_assistant_grants(assistant: &HostAssistantConfig) -> Result<(), String> {
     let mut ids = BTreeSet::new();
     for grant in &assistant.mcp {
         grant.validate()?;
@@ -484,12 +716,22 @@ fn parse_json_or_sse(input: &str) -> Result<Value, String> {
     if let Ok(value) = serde_json::from_str(input) {
         return Ok(value);
     }
+    // Progress notifications can come before the answer in the same stream.
+    let mut first = None;
     for line in input.lines() {
-        if let Some(data) = line.strip_prefix("data:") {
-            if let Ok(value) = serde_json::from_str(data.trim()) {
-                return Ok(value);
-            }
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
+            continue;
+        };
+        if value.get("result").is_some() || value.get("error").is_some() {
+            return Ok(value);
         }
+        first = first.or(Some(value));
+    }
+    if let Some(value) = first {
+        return Ok(value);
     }
     Err("MCP response was neither JSON nor a JSON SSE event".to_string())
 }
@@ -675,6 +917,7 @@ tools = ["search_messages"]
                     token_endpoint: "https://oauth2.googleapis.com/token".to_string(),
                     refresh_token: "refresh".to_string(),
                     scopes: Vec::new(),
+                    ..Default::default()
                 },
             )
             .await
@@ -855,6 +1098,7 @@ tools = ["search_messages"]
                     token_endpoint,
                     refresh_token: "refresh-initial".to_string(),
                     scopes: Vec::new(),
+                    ..Default::default()
                 },
             )
             .await

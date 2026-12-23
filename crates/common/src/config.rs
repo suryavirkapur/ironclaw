@@ -370,6 +370,67 @@ impl HostWhatsAppConfig {
             (None, None) => WhatsAppGroupReplies::Smart,
         }
     }
+
+    /// Participation mode for one group: its own override, else the default.
+    pub fn group_replies_for(&self, group_jid: &str) -> WhatsAppGroupReplies {
+        self.chat_settings(&[group_jid])
+            .and_then(|chat| chat.replies)
+            .unwrap_or_else(|| self.effective_group_replies())
+    }
+
+    /// Per-chat settings for a chat known under any of `ids` (group JID, phone
+    /// number or LID, in any common format).
+    pub fn chat_settings<S: AsRef<str>>(&self, ids: &[S]) -> Option<&HostWhatsAppChatConfig> {
+        self.chats.iter().find_map(|(key, chat)| {
+            ids.iter()
+                .any(|id| same_whatsapp_id(key, id.as_ref()))
+                .then_some(chat)
+        })
+    }
+
+    /// The chat proactive messages go to: `home_chat`, else the owner's first
+    /// other number. `None` leaves only the linked account's own self-chat.
+    pub fn home_number(&self) -> Option<&str> {
+        self.home_chat
+            .as_deref()
+            .into_iter()
+            .chain(self.owner_numbers.iter().map(String::as_str))
+            .map(str::trim)
+            .find(|number| !number.is_empty())
+    }
+}
+
+/// Bare identity behind a phone number, LID or JID: `+1 555-123-4567` and
+/// `15551234567:3@s.whatsapp.net` are the same person.
+pub fn whatsapp_id_key(value: &str) -> String {
+    let user = value.trim().split('@').next().unwrap_or_default();
+    user.split(':')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '+' | '(' | ')'))
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+pub fn same_whatsapp_id(left: &str, right: &str) -> bool {
+    let left = whatsapp_id_key(left);
+    !left.is_empty() && left == whatsapp_id_key(right)
+}
+
+/// Settings for one WhatsApp group or contact, keyed in `[whatsapp.chats]` by
+/// group JID or phone number.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HostWhatsAppChatConfig {
+    /// Human-readable name, so the config stays legible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Overrides `group_replies` for this group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replies: Option<WhatsAppGroupReplies>,
+    /// How the owner wants the assistant to behave in this chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -397,6 +458,13 @@ pub struct HostWhatsAppConfig {
     /// and get the personal-assistant identity, exactly like the self-chat.
     #[serde(default)]
     pub owner_numbers: Vec<String>,
+    /// Which of `owner_numbers` gets briefs, reminders and check-ins. Defaults
+    /// to the first one; without any, the linked account's self-chat is used.
+    #[serde(default)]
+    pub home_chat: Option<String>,
+    /// Per-chat behavior, keyed by group JID or phone number.
+    #[serde(default)]
+    pub chats: BTreeMap<String, HostWhatsAppChatConfig>,
     /// Quiet period (ms) after a message before the agent answers, so several
     /// quick messages become one turn. 0 answers every message separately.
     #[serde(default = "default_whatsapp_burst_window_ms")]
@@ -519,6 +587,8 @@ impl Default for HostWhatsAppConfig {
             self_chat_enabled: default_whatsapp_self_chat(),
             pair_phone_number: None,
             owner_numbers: vec![],
+            home_chat: None,
+            chats: BTreeMap::new(),
             burst_window_ms: default_whatsapp_burst_window_ms(),
             groups: vec![],
             require_mention: None,
@@ -1749,6 +1819,34 @@ non_owner_allow_bash = true
             config.credentials.store,
             PathBuf::from("../data/assistant/credentials/oauth.json")
         );
+    }
+
+    #[test]
+    fn whatsapp_chat_settings_match_any_id_format() {
+        let config: HostWhatsAppConfig = toml::from_str(
+            r#"
+owner_numbers = ["+1 555-000-0001", "+15550000002"]
+
+[chats]
+"120363000000000001@g.us" = { name = "Family", replies = "mention" }
+"+15551234567" = { instructions = "Be formal." }
+"#,
+        )
+        .expect("chats parse");
+        assert_eq!(
+            config.group_replies_for("120363000000000001"),
+            WhatsAppGroupReplies::Mention
+        );
+        assert_eq!(
+            config.group_replies_for("120363000000000002@g.us"),
+            WhatsAppGroupReplies::Smart
+        );
+        let chat = config
+            .chat_settings(&["99@lid", "15551234567:4@s.whatsapp.net"])
+            .expect("contact settings");
+        assert_eq!(chat.instructions.as_deref(), Some("Be formal."));
+        assert_eq!(config.home_number(), Some("+1 555-000-0001"));
+        assert!(!same_whatsapp_id("", ""));
     }
 
     #[test]

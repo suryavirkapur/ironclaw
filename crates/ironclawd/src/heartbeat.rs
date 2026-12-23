@@ -61,7 +61,7 @@ enum Skip {
 }
 
 pub(crate) fn spawn_heartbeat(
-    state: AppState,
+    mut state: AppState,
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -70,6 +70,7 @@ pub(crate) fn spawn_heartbeat(
         loop {
             tokio::select! {
                 _ = tick.tick() => {
+                    state.refresh_settings();
                     if let Err(err) = run_heartbeat_tick(&state).await {
                         tracing::warn!("check-in failed: {err}");
                     }

@@ -42,8 +42,29 @@ configuration notes
   messages authored by the linked account itself in groups are ignored to prevent
   echo loops. admitted group messages are acted on with the linked owner's agent
   privileges, so only allow trusted groups.
+- owner_numbers are the owner's own phones. their direct chats get the owner's full access.
+  home_chat picks which of them receives briefs, reminders and check-ins (default: the first).
+- [whatsapp.chats."<jid or number>"] holds per-chat settings: name, replies ("mention", "smart"
+  or "all", overrides group_replies) and instructions (how to behave there).
 - max_media_bytes applies to whatsapp media download/upload. inbound files sent into a
   firecracker guest are additionally bounded by the guest's 8 mib uploaded-file ceiling.
+
+changing settings by asking
+in a direct chat with the bot the owner can just ask; changes apply from the next message, are
+validated before they are written to the config file (comments survive), and "undo that" reverts
+the last one. examples:
+- "add yourself to the family group and reply to everything there"
+- "in work team only answer when tagged, and keep it formal"
+- "let sam message you" / "stop replying to sam"
+- "join this group: https://chat.whatsapp.com/..."
+- "morning brief at 7:30, and skip the calendar part"
+- "keep answers under two lines from now on"
+- "check on things every 20 minutes"
+- "add this mcp: https://..." (see docs/personal_assistant_mcp.md)
+names are matched against the account's groups and contacts; if several fit, the bot asks. adding
+an owner number or widening host permissions needs a YES <code> reply. groups, routines and
+check-ins cannot change settings. storage paths, ports, credentials, the llm endpoint and channel
+setup are read once at startup and are not offered; edit the file and restart for those.
 
 run command
 cargo run -p ironclawd -- --whatsapp

@@ -30,6 +30,7 @@ tokio = { version = "*", features = [
   "signal",
 ] }
 toml = "*"
+toml_edit = "0.22"
 tracing = "*"
 tracing-subscriber = "*"
 url = "=2.5.8"

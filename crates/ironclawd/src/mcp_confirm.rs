@@ -1,4 +1,6 @@
-use crate::confirmations::{ConfirmationConsume, ConfirmationInputSource, PendingActionStore};
+use crate::confirmations::{
+    ConfirmationConsume, ConfirmationInputSource, PendingActionStore, PendingMcpAction,
+};
 use crate::mcp::{McpGateway, McpToolPolicy};
 use serde_json::{json, Value};
 
@@ -49,7 +51,7 @@ pub async fn call_mcp_with_confirmation(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ConfirmationIngressResult {
     NoConfirmation,
     /// Defensive result for a caller that accidentally feeds model or tool
@@ -58,6 +60,9 @@ pub enum ConfirmationIngressResult {
     Rejected(String),
     Executed(String),
     ExecutionFailed(String),
+    /// The owner approved a change to the assistant itself; the caller has the
+    /// state needed to carry it out.
+    Settings(Box<PendingMcpAction>),
 }
 
 /// Check an inbound user message for `YES <code>` and execute the matching
@@ -82,6 +87,9 @@ pub async fn execute_confirmation_from_ingress(
         ConfirmationConsume::Expired => Ok(ConfirmationIngressResult::Rejected(
             "That confirmation code has expired. Ask the assistant to prepare the action again.".to_string(),
         )),
+        ConfirmationConsume::Ready(action) if action.server == crate::settings_tools::HARNESS => {
+            Ok(ConfirmationIngressResult::Settings(action))
+        }
         ConfirmationConsume::Ready(action) => {
             let request_id = format!("confirm-{}", action.code);
             match gateway

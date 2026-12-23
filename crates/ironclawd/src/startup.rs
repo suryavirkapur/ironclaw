@@ -27,7 +27,7 @@ pub(crate) async fn run_server(
     logging: LoggingHandle,
 ) -> Result<(), IronclawError> {
     let graceful_timeout = Duration::from_millis(config.daemon.graceful_timeout_ms);
-    spawn_reload_signal_task(config_path, logging);
+    spawn_reload_signal_task(config_path.clone(), logging);
     if test_no_bind_enabled() {
         return run_no_bind_daemon().await;
     }
@@ -49,7 +49,7 @@ pub(crate) async fn run_server(
         None
     };
     let addr = format!("{}:{}", config.server.bind, config.server.port);
-    let state = AppState::new(config)?;
+    let state = AppState::with_config_path(config, Some(config_path))?;
     let public_legacy_routes = Router::new()
         .route("/ws", get(ws_handler))
         .route("/api/gateway/pair/start", post(gateway_pair_start_handler))
@@ -59,6 +59,10 @@ pub(crate) async fn run_server(
         )
         .route("/api/gateway/status", get(gateway_status_handler))
         .route("/webhooks/{channel}", post(webhook_handler))
+        .route(
+            crate::mcp_admin::CALLBACK_PATH,
+            get(crate::mcp_admin::callback_handler),
+        )
         .with_state(state.clone());
     let protected_legacy_routes = Router::new()
         .route("/api/soul-guard/pending", get(soul_guard_pending_handler))
@@ -76,6 +80,7 @@ pub(crate) async fn run_server(
     let app = public_legacy_routes
         .merge(protected_legacy_routes)
         .merge(api_routes)
+        .merge(crate::harness_mcp::router(state.clone()).map_err(IronclawError::new)?)
         .layer(middleware::from_fn(security_response_headers));
 
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -137,7 +142,11 @@ pub(crate) async fn run_server(
             let whatsapp_state = state.clone();
             let rx = shutdown_rx.clone();
             Some(tokio::spawn(async move {
-                let channel = channel::whatsapp::WhatsAppChannel::start(wa_config).await?;
+                let channel = channel::whatsapp::WhatsAppChannel::start(
+                    wa_config,
+                    whatsapp_state.settings.clone(),
+                )
+                .await?;
                 channel::run_channel_loop(whatsapp_state, channel, rx).await
             }))
         }

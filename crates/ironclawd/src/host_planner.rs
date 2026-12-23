@@ -194,10 +194,10 @@ pub(crate) fn personal_mcp_prompt_context(state: &AppState, agent_id: &str) -> S
         .map(|record| record.manifest.clone());
     let mut lines = vec![
         "Personal assistant MCP policy (authoritative, host enforced):".to_string(),
-        "Personal MCP routes (call with mcp_call):".to_string(),
+        "Personal MCP routes (call with mcp_call; if you are not sure what a tool does or which arguments it takes, look it up with mcp_tools first):".to_string(),
     ];
     let mut visible_routes = 0usize;
-    for server in grants {
+    for server in grants.iter() {
         // The gateway gives a farm manifest route precedence over a same-id
         // personal route, so do not advertise a shadowed personal route.
         let shadowed_by_farm = farm_manifest.as_ref().is_some_and(|manifest| {
@@ -209,17 +209,23 @@ pub(crate) fn personal_mcp_prompt_context(state: &AppState, agent_id: &str) -> S
         if shadowed_by_farm {
             continue;
         }
-        for tool in &server.tools {
-            visible_routes = visible_routes.saturating_add(1);
-            let policy = if server.requires_confirmation(tool) {
-                "requires user confirmation"
-            } else {
-                "direct/read-only"
-            };
-            lines.push(format!(
-                "- server=`{}`, tool=`{}` ({policy})",
-                server.id, tool
-            ));
+        visible_routes = visible_routes.saturating_add(server.tools.len());
+        let (ask, direct): (Vec<_>, Vec<_>) = server
+            .tools
+            .iter()
+            .map(String::as_str)
+            .partition(|tool| server.requires_confirmation(tool));
+        for (policy, tools) in [
+            ("runs directly", direct),
+            ("requires user confirmation", ask),
+        ] {
+            if !tools.is_empty() {
+                lines.push(format!(
+                    "- server=`{}` ({policy}): {}",
+                    server.id,
+                    tools.join(", ")
+                ));
+            }
         }
     }
     if visible_routes == 0 {
@@ -616,6 +622,10 @@ pub(crate) async fn run_host_turn(
         user_id,
         &tool_specs,
     ));
+    if allowed_tools.iter().any(|tool| tool == "settings_set") {
+        memory_block.push_str("\n\n");
+        memory_block.push_str(&crate::settings_tools::prompt_context(&state.host_config));
+    }
     let mut observations = Vec::new();
     let max_steps = state.host_config.computer.max_turn_steps.max(1);
 
@@ -670,6 +680,17 @@ pub(crate) async fn run_host_turn(
                         }
                         Err(err) => (false, err),
                     }
+                }
+            } else if tools::is_settings_tool(&tool) {
+                if allowed_tools.contains(&tool)
+                    && is_owner_assistant_identity(&state.host_config, user_id)
+                {
+                    match crate::settings_tools::execute(state, &tool, &input).await {
+                        Ok(output) => (true, output),
+                        Err(err) => (false, err),
+                    }
+                } else {
+                    (false, format!("tool not allowed: {tool}"))
                 }
             } else if tool == "publish_artifact" {
                 match reaction_ctx {

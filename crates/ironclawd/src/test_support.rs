@@ -44,3 +44,41 @@ pub(crate) fn host_tool_request(
         input: input.to_string(),
     }
 }
+
+/// Assistant state backed by a real config file, so settings can be changed.
+/// `extra` is appended to the file.
+pub(crate) fn settings_test_state(
+    extra: &str,
+) -> (tempfile::TempDir, AppState, std::path::PathBuf) {
+    std::env::set_var("OPENAI_API_KEY", "test-only-api-key");
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("ironclawd.toml");
+    let text = format!(
+        r#"# test config
+execution_mode = "host_only"
+[server]
+bind = "127.0.0.1"
+port = 9938
+[storage]
+users_root = "users"
+[llm]
+model = "test/model"
+base_url = "http://127.0.0.1:9"
+api = "chat_completions"
+[firecracker]
+enabled = false
+kernel_path = "k"
+rootfs_path = "r"
+api_socket_dir = "s"
+[credentials]
+store = "credentials/oauth.json"
+[assistant]
+agent = "owner"
+{extra}
+"#
+    );
+    std::fs::write(&path, &text).expect("write config");
+    let config = crate::host_home::parse_host_config(&text, &path).expect("test config");
+    let state = AppState::with_config_path(config, Some(path.clone())).expect("state");
+    (directory, state, path)
+}

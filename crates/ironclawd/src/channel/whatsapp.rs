@@ -1,13 +1,17 @@
 use super::{Channel, IncomingMessage, ReplyReference};
-use crate::state::IronclawError;
+use crate::settings::LiveSettings;
+use crate::settings_tools::{ChatDirectory, GroupInfo, JoinedGroup};
+use crate::state::{AppState, IronclawError};
 use crate::storage::MAX_INBOUND_FILE_BYTES;
 use crate::whatsapp::{
     markdown_to_whatsapp, send_whatsapp_artifact, send_whatsapp_message_with_reply,
     send_whatsapp_reaction, send_whatsapp_typing, start_whatsapp_bot, IncomingWhatsAppMessage,
     WhatsAppConnection,
 };
-use common::config::HostWhatsAppConfig;
+use crate::whatsapp_contacts::{Contact, ContactBook};
+use common::config::{same_whatsapp_id, whatsapp_id_key, HostWhatsAppConfig};
 use common::proto::ironclaw::Artifact;
+use std::collections::HashMap;
 use std::path::Path as StdPath;
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
@@ -18,28 +22,95 @@ pub(crate) struct WhatsAppChannel {
     client: Arc<Client>,
     rx: mpsc::Receiver<IncomingWhatsAppMessage>,
     stopped: watch::Receiver<bool>,
-    config: HostWhatsAppConfig,
+    settings: Arc<LiveSettings>,
     /// User keys (phone number and LID) of the linked account, used to tell the
     /// owner's self-chat apart from contacts. Empty until the client reports them.
     own_user_keys: std::sync::Mutex<Vec<String>>,
-    /// Conversations opened by one of `whatsapp.owner_numbers`.
-    owner_conversations: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Phone number and LID behind each direct conversation. WhatsApp may
+    /// address a chat by either, while the config usually has the number.
+    peers: std::sync::Mutex<HashMap<String, Vec<String>>>,
+}
+
+/// The linked account's groups and contacts, for the settings tools.
+struct WhatsAppDirectory {
+    client: Arc<Client>,
+    contacts: Arc<ContactBook>,
+}
+
+#[async_trait::async_trait]
+impl ChatDirectory for WhatsAppDirectory {
+    fn account(&self) -> Option<String> {
+        self.client.pn().map(|jid| format!("+{}", jid.user_base()))
+    }
+
+    async fn groups(&self) -> Result<Vec<GroupInfo>, String> {
+        let groups = self
+            .client
+            .groups()
+            .list_participating()
+            .await
+            .map_err(|err| format!("reading WhatsApp groups failed: {err}"))?;
+        Ok(groups
+            .into_iter()
+            // A community's parent is a container, not a chat.
+            .filter(|group| !group.is_parent_group())
+            .map(|group| GroupInfo {
+                id: group.id.to_non_ad().to_string(),
+                name: group.subject.unwrap_or_default(),
+                members: group.participant_count,
+            })
+            .collect())
+    }
+
+    async fn join(&self, invite: &str) -> Result<JoinedGroup, String> {
+        let groups = self.client.groups();
+        let name = groups
+            .get_invite_info(invite)
+            .await
+            .map_err(|err| format!("that invite link does not work: {err}"))?
+            .subject
+            .unwrap_or_default();
+        let joined = groups
+            .join_with_invite_code(invite)
+            .await
+            .map_err(|err| format!("joining the group failed: {err}"))?;
+        Ok(JoinedGroup {
+            id: joined.group_jid().to_non_ad().to_string(),
+            name,
+            waiting_for_approval: matches!(
+                joined,
+                whatsapp_rust::JoinGroupResult::PendingApproval(_)
+            ),
+        })
+    }
+
+    fn contacts(&self, query: &str) -> Vec<Contact> {
+        self.contacts.find(query)
+    }
 }
 
 impl WhatsAppChannel {
-    pub(crate) async fn start(config: HostWhatsAppConfig) -> Result<Self, IronclawError> {
+    pub(crate) async fn start(
+        config: HostWhatsAppConfig,
+        settings: Arc<LiveSettings>,
+    ) -> Result<Self, IronclawError> {
         let WhatsAppConnection {
             client,
             messages,
             stopped,
-        } = start_whatsapp_bot(&config).await?;
+            contacts,
+        } = start_whatsapp_bot(&config, settings.clone()).await?;
+        settings.set_directory(Arc::new(WhatsAppDirectory {
+            client: client.clone(),
+            contacts,
+        }));
         Ok(Self {
             client,
             rx: messages,
             stopped,
-            config,
+            settings,
             own_user_keys: std::sync::Mutex::new(Vec::new()),
-            owner_conversations: std::sync::Mutex::new(std::collections::HashSet::new()),
+            peers: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -75,6 +146,91 @@ impl WhatsAppChannel {
             .map(|keys| crate::state::whatsapp_is_self_chat(conversation_id, &keys))
             .unwrap_or(false)
     }
+
+    fn remember_peer(&self, conversation_id: &str, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(mut peers) = self.peers.lock() {
+            let known = peers.entry(conversation_id.to_string()).or_default();
+            for id in ids {
+                if !known.contains(&id) {
+                    known.push(id);
+                }
+            }
+        }
+    }
+
+    /// Every id a conversation is known under, its own JID included.
+    fn conversation_ids(&self, conversation_id: &str) -> Vec<String> {
+        let mut ids = vec![conversation_id.to_string()];
+        if let Ok(peers) = self.peers.lock() {
+            ids.extend(peers.get(conversation_id).into_iter().flatten().cloned());
+        }
+        ids
+    }
+
+    /// Learn the other id (number or LID) of a direct chat from WhatsApp's own
+    /// mapping, which survives restarts.
+    async fn resolve_peer(&self, conversation_id: &str) {
+        let Ok(jid) = conversation_id.parse::<Jid>() else {
+            return;
+        };
+        if jid.is_group() {
+            return;
+        }
+        match self.client.get_lid_pn_entry(&jid).await {
+            Ok(Some(entry)) => self.remember_peer(
+                conversation_id,
+                vec![entry.phone_number.to_string(), entry.lid.to_string()],
+            ),
+            Ok(None) => {}
+            Err(err) => tracing::warn!("whatsapp number lookup failed: {err}"),
+        }
+    }
+
+    /// The chat with `number`: an open one if there is one, else the address
+    /// WhatsApp would use for it.
+    async fn direct_conversation(&self, number: &str) -> Option<String> {
+        let open = self
+            .peers
+            .lock()
+            .ok()
+            .and_then(|peers| open_conversation_with(&peers, number));
+        if open.is_some() {
+            return open;
+        }
+        let user = whatsapp_id_key(number);
+        if user.is_empty() {
+            return None;
+        }
+        let address = if number.trim().ends_with("@lid") {
+            format!("{user}@lid")
+        } else {
+            format!("{user}@s.whatsapp.net")
+        };
+        let conversation = match address.parse::<Jid>() {
+            Ok(jid) => match self.client.get_lid_pn_entry(&jid).await {
+                Ok(Some(entry)) => format!("{}@lid", entry.lid),
+                _ => address,
+            },
+            Err(_) => return None,
+        };
+        self.remember_peer(&conversation, vec![user]);
+        Some(conversation)
+    }
+}
+
+fn open_conversation_with(peers: &HashMap<String, Vec<String>>, number: &str) -> Option<String> {
+    peers
+        .iter()
+        .filter(|(conversation, ids)| {
+            same_whatsapp_id(conversation, number)
+                || ids.iter().any(|id| same_whatsapp_id(id, number))
+        })
+        // WhatsApp is moving direct chats to LIDs; prefer that one.
+        .max_by_key(|(conversation, _)| (conversation.ends_with("@lid"), *conversation))
+        .map(|(conversation, _)| conversation.clone())
 }
 
 /// The next message, or `None` once the client has stopped for good. Ending
@@ -128,34 +284,44 @@ impl Channel for WhatsAppChannel {
         // The guest runtime has an independent 8 MiB upload ceiling. Operators can
         // lower the channel limit with max_media_bytes, but raising it cannot
         // exceed the payload size the guest is willing to receive.
-        self.config
+        self.settings
+            .config()
+            .whatsapp
             .max_media_bytes
             .min(MAX_INBOUND_FILE_BYTES as u64)
     }
 
     fn turn_guidance(&self, incoming: &IncomingMessage) -> Option<String> {
-        Some(match incoming.group_addressed {
+        let config = &self.settings.config().whatsapp;
+        let guidance = match incoming.group_addressed {
             Some(addressed) => crate::channel::group_chat_guidance(
                 addressed,
-                self.config.effective_group_replies()
+                config.group_replies_for(&incoming.conversation_id)
                     == common::config::WhatsAppGroupReplies::Smart,
             ),
             None => crate::channel::direct_chat_guidance(),
+        };
+        let instructions = config
+            .chat_settings(&self.conversation_ids(&incoming.conversation_id))
+            .and_then(|chat| chat.instructions.as_deref())
+            .map(str::trim)
+            .filter(|instructions| !instructions.is_empty());
+        Some(match instructions {
+            Some(instructions) => {
+                format!("{guidance}\n[The owner's instructions for this chat: {instructions}]")
+            }
+            None => guidance,
         })
     }
 
     fn burst_window(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.config.burst_window_ms)
+        std::time::Duration::from_millis(self.settings.config().whatsapp.burst_window_ms)
     }
 
     async fn recv(&mut self) -> Option<IncomingMessage> {
         let incoming = next_message(&mut self.rx, &mut self.stopped).await?;
         self.refresh_own_user_keys().await;
-        if incoming.from_owner {
-            if let Ok(mut owners) = self.owner_conversations.lock() {
-                owners.insert(incoming.sender_jid.clone());
-            }
-        }
+        self.remember_peer(&incoming.sender_jid, incoming.peer_ids.clone());
         Some(incoming_channel_message(incoming))
     }
 
@@ -180,7 +346,7 @@ impl Channel for WhatsAppChannel {
             conversation_id,
             artifact,
             reply,
-            self.config.max_media_bytes,
+            self.settings.config().whatsapp.max_media_bytes,
         )
         .await
     }
@@ -223,11 +389,11 @@ impl Channel for WhatsAppChannel {
         // The owner's self-chat gets the personal assistant; allowlisted contacts
         // and groups get their own identity once personal MCP grants exist.
         let is_owner_chat = self.is_self_chat(conversation_id)
-            || self
-                .owner_conversations
-                .lock()
-                .map(|owners| owners.contains(conversation_id))
-                .unwrap_or(false);
+            || (!conversation_id.ends_with("@g.us")
+                && self
+                    .conversation_ids(conversation_id)
+                    .iter()
+                    .any(|id| crate::whatsapp::is_owner_number(&state.host_config.whatsapp, id)));
         crate::state::whatsapp_channel_agent(&state.host_config, conversation_id, is_owner_chat)
     }
 
@@ -235,28 +401,36 @@ impl Channel for WhatsAppChannel {
         format!("{}-{}", whatsapp_jid_session_id(conversation_id), user_id)
     }
 
+    async fn home_conversation(&self, state: &AppState) -> Option<String> {
+        let number = state.host_config.whatsapp.home_number()?;
+        self.direct_conversation(number).await
+    }
+
     async fn seed_conversation_ids(&self, state: &crate::state::AppState) -> Vec<String> {
         self.refresh_own_user_keys().await;
         let user_id = crate::state::whatsapp_default_agent(&state.host_config);
         let own_pn = self.client.pn();
         let own_lid = self.client.lid();
-        let mut conversations =
-            seeded_whatsapp_conversation_ids(&state.host_config.storage.users_root, &user_id)
-                .into_iter()
-                .filter(|jid| {
-                    seeded_conversation_is_allowed(
-                        &self.config,
-                        jid,
-                        own_pn.as_ref(),
-                        own_lid.as_ref(),
-                    )
-                })
-                .collect::<Vec<_>>();
+        let config = &state.host_config.whatsapp;
+        let mut conversations = Vec::new();
+        for jid in seeded_whatsapp_conversation_ids(&state.host_config.storage.users_root, &user_id)
+        {
+            self.resolve_peer(&jid).await;
+            if seeded_conversation_is_allowed(
+                config,
+                &jid,
+                &self.conversation_ids(&jid),
+                own_pn.as_ref(),
+                own_lid.as_ref(),
+            ) {
+                conversations.push(jid);
+            }
+        }
         // Proactive owner delivery must work even before the first inbound
         // assistant message has created a transcript. The owner's linked-device
         // identity is itself a direct-chat JID, so seed it as the self-chat when
         // self-chat access is enabled.
-        if self.config.self_chat_enabled {
+        if config.self_chat_enabled {
             if let Some(own_jid) = own_pn.as_ref().or(own_lid.as_ref()) {
                 conversations.push(own_jid.to_non_ad().to_string());
             }
@@ -444,6 +618,7 @@ fn whatsapp_session_conversation_id(session_id: &str, user_id: &str) -> Option<S
 fn seeded_conversation_is_allowed(
     config: &HostWhatsAppConfig,
     conversation_jid: &str,
+    ids: &[String],
     own_pn: Option<&Jid>,
     own_lid: Option<&Jid>,
 ) -> bool {
@@ -458,7 +633,9 @@ fn seeded_conversation_is_allowed(
     {
         return config.self_chat_enabled;
     }
-    crate::whatsapp::is_allowlisted(config, jid.user_base())
+    ids.iter().any(|id| {
+        crate::whatsapp::is_allowlisted(config, id) || crate::whatsapp::is_owner_number(config, id)
+    })
 }
 
 fn seeded_whatsapp_conversation_ids(users_root: &StdPath, user_id: &str) -> Vec<String> {
@@ -647,7 +824,7 @@ mod tests {
             upload: None,
             quoted_text: None,
             quote_text: None,
-            from_owner: false,
+            peer_ids: Vec::new(),
             reaction: Some(reaction),
             group: None,
         };
@@ -713,33 +890,56 @@ mod tests {
         assert!(seeded_conversation_is_allowed(
             &config,
             "15551234567@s.whatsapp.net",
+            &["15551234567@s.whatsapp.net".to_string()],
             Some(&own_pn),
             Some(&own_lid),
         ));
         assert!(seeded_conversation_is_allowed(
             &config,
             "120363000000000000@g.us",
+            &["120363000000000000@g.us".to_string()],
             Some(&own_pn),
             Some(&own_lid),
         ));
         assert!(seeded_conversation_is_allowed(
             &config,
             "15550000000@s.whatsapp.net",
+            &["15550000000@s.whatsapp.net".to_string()],
             Some(&own_pn),
             Some(&own_lid),
         ));
         assert!(!seeded_conversation_is_allowed(
             &config,
             "19999999999@s.whatsapp.net",
+            &["19999999999@s.whatsapp.net".to_string()],
             Some(&own_pn),
             Some(&own_lid),
         ));
         assert!(!seeded_conversation_is_allowed(
             &config,
             "120363999999999999@g.us",
+            &["120363999999999999@g.us".to_string()],
             Some(&own_pn),
             Some(&own_lid),
         ));
+        // The owner's chat is stored under its LID, the config has the number.
+        let owner = HostWhatsAppConfig {
+            owner_numbers: vec!["+1 555-777-0000".to_string()],
+            ..config.clone()
+        };
+        let ids = ["888@lid".to_string(), "15557770000".to_string()];
+        for (config, allowed) in [(&owner, true), (&config, false)] {
+            assert_eq!(
+                seeded_conversation_is_allowed(
+                    config,
+                    "888@lid",
+                    &ids,
+                    Some(&own_pn),
+                    Some(&own_lid)
+                ),
+                allowed
+            );
+        }
         let self_chat_disabled = HostWhatsAppConfig {
             self_chat_enabled: false,
             ..config
@@ -747,8 +947,28 @@ mod tests {
         assert!(!seeded_conversation_is_allowed(
             &self_chat_disabled,
             "15550000000@s.whatsapp.net",
+            &["15550000000@s.whatsapp.net".to_string()],
             Some(&own_pn),
             Some(&own_lid),
         ));
+    }
+    #[test]
+    fn open_chat_is_found_by_number_and_prefers_the_lid_address() {
+        let peers = HashMap::from([
+            (
+                "15557770000@s.whatsapp.net".to_string(),
+                vec!["15557770000".to_string()],
+            ),
+            (
+                "888@lid".to_string(),
+                vec!["15557770000".to_string(), "888".to_string()],
+            ),
+            ("999@lid".to_string(), vec!["15551112222".to_string()]),
+        ]);
+        assert_eq!(
+            open_conversation_with(&peers, "+1 555-777-0000").as_deref(),
+            Some("888@lid")
+        );
+        assert!(open_conversation_with(&peers, "+15550009999").is_none());
     }
 }

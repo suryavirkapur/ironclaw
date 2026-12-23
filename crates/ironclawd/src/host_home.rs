@@ -167,9 +167,14 @@ pub fn load_host_config_from_path(path: &Path) -> Result<HostConfig, IronclawErr
             config_path.display()
         ))
     })?;
-    let mut config: HostConfig = toml::from_str(&contents)
+    parse_host_config(&contents, &config_path)
+}
+
+/// Parse config text that lives (or will live) at `config_path`.
+pub fn parse_host_config(contents: &str, config_path: &Path) -> Result<HostConfig, IronclawError> {
+    let mut config: HostConfig = toml::from_str(contents)
         .map_err(|err| IronclawError::new(format!("config parse failed: {err}")))?;
-    config.resolve_relative_paths(&config_root(&config_path)?);
+    config.resolve_relative_paths(&config_root(config_path)?);
     Ok(config)
 }
 

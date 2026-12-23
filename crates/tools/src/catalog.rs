@@ -38,6 +38,22 @@ pub fn is_owner_assistant_tool(name: &str) -> bool {
     OWNER_ASSISTANT_TOOL_NAMES.contains(&name)
 }
 
+/// Tools that change the assistant's own configuration. They are offered only
+/// in a direct chat with the owner, never to routines, check-ins or groups.
+pub const SETTINGS_TOOL_NAMES: [&str; 4] = [
+    "settings_get",
+    "settings_set",
+    "settings_undo",
+    "mcp_servers",
+];
+/// Settings tools that need a linked WhatsApp account.
+pub const WHATSAPP_ADMIN_TOOL_NAMES: [&str; 3] =
+    ["whatsapp_chats", "whatsapp_chat_set", "whatsapp_group_join"];
+
+pub fn is_settings_tool(name: &str) -> bool {
+    SETTINGS_TOOL_NAMES.contains(&name) || WHATSAPP_ADMIN_TOOL_NAMES.contains(&name)
+}
+
 pub fn builtin_tool_names(allow_file: bool, allow_bash: bool, allow_browser: bool) -> Vec<String> {
     let mut names = [
         "code_exec",
@@ -326,6 +342,85 @@ pub fn tool_spec(name: &str) -> ToolSpec {
                 &["emoji"],
             ),
         ),
+        "mcp_tools" => (
+            "Look up what the tools of a connected MCP server do. Without tool: names with a short description, optionally filtered by search. With tool: its full description and input schema for mcp_call.",
+            object(
+                json!({
+                    "server": {"type": "string"},
+                    "tool": {"type": "string", "description": "Exact tool name"},
+                    "search": {"type": "string", "description": "Word to filter the list by"}
+                }),
+                &["server"],
+            ),
+        ),
+        "mcp_servers" => (
+            "Manage your MCP servers (integrations). connect adds one by URL: it goes live at once, or returns a sign-in link for the owner. finish completes a sign-in with the address of the page the owner landed on. set_approval chooses which tools run directly and which ask the owner first. remove disconnects one. list shows them.",
+            object(
+                json!({
+                    "action": {"type": "string", "enum": ["list", "connect", "finish", "set_approval", "remove"]},
+                    "server": {"type": "string", "description": "Short name, e.g. t3code. Optional for connect; reuse a connected name to sign in again"},
+                    "url": {"type": "string", "description": "connect: the server's MCP URL"},
+                    "token": {"type": "string", "description": "connect: access token, only if the owner gave one"},
+                    "callback": {"type": "string", "description": "finish: full address pasted by the owner"},
+                    "tools": {"type": "array", "items": {"type": "string"}, "description": "set_approval: tool names; omit for all"},
+                    "approval": {"type": "string", "enum": ["direct", "ask"], "description": "set_approval: direct runs right away, ask waits for the owner's YES"}
+                }),
+                &["action"],
+            ),
+        ),
+        "settings_get" => (
+            "List your own settings with their current values and what each one does. Pass search to narrow the list (and see long values in full).",
+            object(
+                json!({"search": {"type": "string", "description": "Optional word to look for, e.g. brief, timezone, model"}}),
+                &[],
+            ),
+        ),
+        "settings_set" => (
+            "Change your own settings. Takes effect from the next message, with no restart, and can be undone with settings_undo. Use it whenever the owner asks you to behave differently, change a time, model, limit, standing instruction and so on. For one WhatsApp group or person use whatsapp_chat_set.",
+            object(
+                json!({
+                    "changes": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": {"type": "string", "description": "Setting key from settings_get, e.g. assistant.routines.morning_brief.time"},
+                                "action": {"type": "string", "enum": ["set", "add", "remove", "reset"], "description": "set replaces the value (default). add/remove change one entry of a list, or one line of a text such as assistant.instructions, and keep the rest. reset returns to the default."},
+                                "value": {"description": "New value, or the entry to add/remove. Omit for reset."}
+                            },
+                            "required": ["key"],
+                            "additionalProperties": false
+                        }
+                    }
+                }),
+                &["changes"],
+            ),
+        ),
+        "settings_undo" => (
+            "Undo the most recent settings change (including WhatsApp group and contact changes). Call again to go further back.",
+            object(json!({}), &[]),
+        ),
+        "whatsapp_chats" => (
+            "Show WhatsApp groups and people: which ones you are active in, which other groups the account is in, and each one's behavior. Pass search to find a group or a contact by name.",
+            object(json!({"search": {"type": "string", "description": "Part of a group or contact name"}}), &[]),
+        ),
+        "whatsapp_chat_set" => (
+            "Turn yourself on or off in a WhatsApp group or for a person, and set how you behave there. Accepts the plain name, so you do not need the id first.",
+            object(
+                json!({
+                    "chat": {"type": "string", "description": "Group name, contact name, phone number with country code, or id from whatsapp_chats"},
+                    "enabled": {"type": "boolean", "description": "true: take part in this group / answer this person. false: stop."},
+                    "replies": {"type": "string", "enum": ["mention", "smart", "all", "default"], "description": "Groups only. mention: only when mentioned or replied to. smart: also when clearly useful. all: every message. default: follow whatsapp.group_replies."},
+                    "instructions": {"type": "string", "description": "How to behave in this chat (tone, language, topics, limits). Replaces the old text; empty clears it."}
+                }),
+                &["chat"],
+            ),
+        ),
+        "whatsapp_group_join" => (
+            "Join a WhatsApp group from an invite link the owner sent, and turn yourself on there.",
+            object(json!({"invite": {"type": "string", "description": "https://chat.whatsapp.com/... link"}}), &["invite"]),
+        ),
         _ => (
             "Run an allowlisted custom tool inside the Firecracker guest.",
             object(json!({"input": {"type": "string"}}), &["input"]),
@@ -391,6 +486,14 @@ mod tests {
             "await_task",
             "import_artifact",
             "whatsapp_react",
+            "mcp_tools",
+            "mcp_servers",
+            "settings_get",
+            "settings_set",
+            "settings_undo",
+            "whatsapp_chats",
+            "whatsapp_chat_set",
+            "whatsapp_group_join",
         ] {
             let spec = tool_spec(name);
             assert_eq!(spec.name, name);

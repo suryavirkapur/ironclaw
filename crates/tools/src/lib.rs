@@ -7,7 +7,8 @@ use std::path::{Component, Path, PathBuf};
 
 pub use browser::{BraveSearchCredentials, BrowserTool, BrowserToolConfig};
 pub use catalog::{
-    builtin_tool_names, is_owner_assistant_tool, tool_spec, ToolSpec, OWNER_ASSISTANT_TOOL_NAMES,
+    builtin_tool_names, is_owner_assistant_tool, is_settings_tool, tool_spec, ToolSpec,
+    OWNER_ASSISTANT_TOOL_NAMES, SETTINGS_TOOL_NAMES, WHATSAPP_ADMIN_TOOL_NAMES,
 };
 
 const BROWSER_MAX_OUTPUT_CHARS: usize = 50_000;

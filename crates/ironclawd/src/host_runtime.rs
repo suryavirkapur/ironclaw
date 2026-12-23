@@ -333,6 +333,7 @@ pub(crate) fn allowed_tools_for_agent(state: &AppState, agent_id: &str) -> Vec<S
     let Some(record) = record else {
         if state.mcp_gateway.has_personal_grants(agent_id) {
             tools.push("mcp_call".to_string());
+            tools.push("mcp_tools".to_string());
         }
         if owner_subagents {
             tools.push("delegate_task".to_string());
@@ -355,6 +356,7 @@ pub(crate) fn allowed_tools_for_agent(state: &AppState, agent_id: &str) -> Vec<S
     );
     if !record.manifest.mcp.is_empty() || state.mcp_gateway.has_personal_grants(agent_id) {
         tools.push("mcp_call".to_string());
+        tools.push("mcp_tools".to_string());
     }
     tools.push("share_artifact".to_string());
     tools.push("import_artifact".to_string());

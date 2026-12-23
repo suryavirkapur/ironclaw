@@ -101,7 +101,7 @@ pub fn provider_endpoints(command: &AuthConnectCommand) -> Result<OAuthProviderE
     })
 }
 
-fn validate_https_endpoint(name: &str, endpoint: &str) -> Result<(), String> {
+pub(crate) fn validate_https_endpoint(name: &str, endpoint: &str) -> Result<(), String> {
     let url = reqwest::Url::parse(endpoint)
         .map_err(|err| format!("OAuth {name} endpoint is invalid: {err}"))?;
     if !url.username().is_empty() || url.password().is_some() {
@@ -312,7 +312,7 @@ async fn respond_loopback(stream: &mut tokio::net::TcpStream, status: u16, messa
     let _ = stream.shutdown().await;
 }
 
-fn html_escape(input: &str) -> String {
+pub(crate) fn html_escape(input: &str) -> String {
     input
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -320,7 +320,7 @@ fn html_escape(input: &str) -> String {
         .replace('"', "&quot;")
 }
 
-#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct StoredOAuthCredential {
     pub provider: String,
     pub client_id: String,
@@ -328,9 +328,20 @@ pub struct StoredOAuthCredential {
     pub client_secret: Option<String>,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
+    /// Empty when the provider only hands out an access token.
+    #[serde(default)]
     pub refresh_token: String,
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// Kept on disk only when there is no refresh token to mint one from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<String>,
+    /// When `access_token` stops working; unset means it does not expire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    /// RFC 8707 resource the tokens are bound to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
 }
 
 impl std::fmt::Debug for StoredOAuthCredential {
@@ -347,6 +358,12 @@ impl std::fmt::Debug for StoredOAuthCredential {
             .field("token_endpoint", &self.token_endpoint)
             .field("refresh_token", &"<redacted>")
             .field("scopes", &self.scopes)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("resource", &self.resource)
             .finish()
     }
 }
@@ -438,9 +455,21 @@ impl CredentialBroker {
         validate_credential_name(name)?;
         validate_stored_credential(&credential)?;
         let mut state = self.state.lock().await;
+        // Another process (`auth connect`) may have written since we last read.
+        state.file = read_credential_file(&self.path)?;
         state.cache.remove(name);
         state.file.credentials.insert(name.to_string(), credential);
         write_private_json(&self.path, &state.file)
+    }
+
+    pub async fn remove_credential(&self, name: &str) -> Result<(), String> {
+        let mut state = self.state.lock().await;
+        state.file = read_credential_file(&self.path)?;
+        state.cache.remove(name);
+        if state.file.credentials.remove(name).is_some() {
+            write_private_json(&self.path, &state.file)?;
+        }
+        Ok(())
     }
 
     /// Return a fresh access token for a logical credential, or `Ok(None)` when
@@ -459,6 +488,18 @@ impl CredentialBroker {
             return Ok(None);
         };
         validate_stored_credential(&credential)?;
+        if credential.refresh_token.is_empty() {
+            let live = credential.expires_at_ms.is_none_or(|expiry| {
+                expiry > now.saturating_add(self.expiry_skew.as_millis() as u64)
+            });
+            return if live {
+                Ok(credential.access_token)
+            } else {
+                Err(format!(
+                    "the sign-in {name} has expired; the owner has to sign in again"
+                ))
+            };
+        }
         if let Some(cached) = state.cache.get(name) {
             if cached.refresh_token == credential.refresh_token
                 && cached.expires_at_ms > now.saturating_add(self.expiry_skew.as_millis() as u64)
@@ -471,6 +512,7 @@ impl CredentialBroker {
             &credential.token_endpoint,
             &credential.client_id,
             credential.client_secret.as_deref(),
+            credential.resource.as_deref(),
             &TokenMintRequest::Refresh {
                 refresh_token: &credential.refresh_token,
             },
@@ -560,9 +602,13 @@ async fn mint_access_token(
     token_endpoint: &str,
     client_id: &str,
     client_secret: Option<&str>,
+    resource: Option<&str>,
     request: &TokenMintRequest<'_>,
 ) -> Result<MintedToken, String> {
     let mut form = vec![("client_id", client_id.to_string())];
+    if let Some(resource) = resource {
+        form.push(("resource", resource.to_string()));
+    }
     if let Some(secret) = client_secret {
         form.push(("client_secret", secret.to_string()));
     }
@@ -614,6 +660,14 @@ async fn mint_access_token(
 }
 
 fn validate_stored_credential(credential: &StoredOAuthCredential) -> Result<(), String> {
+    if credential.refresh_token.is_empty()
+        && credential
+            .access_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty())
+    {
+        return Ok(());
+    }
     if credential.client_id.trim().is_empty() {
         return Err("OAuth credential client_id must be non-empty".to_string());
     }
@@ -678,6 +732,7 @@ pub async fn run_auth_connect(
         &endpoints.token,
         &command.client_id,
         command.client_secret.as_deref(),
+        None,
         &TokenMintRequest::AuthorizationCode {
             code: &code,
             redirect_uri: &redirect_uri,
@@ -703,6 +758,7 @@ pub async fn run_auth_connect(
                 token_endpoint: endpoints.token,
                 refresh_token,
                 scopes: command.scopes,
+                ..Default::default()
             },
         )
         .await?;
@@ -713,6 +769,61 @@ pub async fn run_auth_connect(
     );
     println!("The store is owner-only (0600); access tokens are minted in memory only.");
     Ok(())
+}
+
+/// A sign-in the owner approved, ready to be traded for a credential.
+pub(crate) struct ApprovedSignIn<'a> {
+    pub provider: &'a str,
+    pub client_id: &'a str,
+    pub client_secret: Option<&'a str>,
+    pub authorization_endpoint: &'a str,
+    pub token_endpoint: &'a str,
+    pub resource: &'a str,
+    pub scopes: &'a [String],
+    pub code: &'a str,
+    pub redirect_uri: &'a str,
+    pub verifier: &'a str,
+}
+
+/// Trade an authorization code for a storable credential. Providers without
+/// refresh tokens leave an access token that lasts until it expires. Also
+/// returns the first access token.
+pub(crate) async fn redeem_sign_in(
+    client: &reqwest::Client,
+    approved: ApprovedSignIn<'_>,
+) -> Result<(StoredOAuthCredential, String), String> {
+    let minted = mint_access_token(
+        client,
+        approved.token_endpoint,
+        approved.client_id,
+        approved.client_secret,
+        Some(approved.resource),
+        &TokenMintRequest::AuthorizationCode {
+            code: approved.code,
+            redirect_uri: approved.redirect_uri,
+            verifier: approved.verifier,
+        },
+    )
+    .await?;
+    let refresh_token = minted.refresh_token.unwrap_or_default();
+    let keep_access_token = refresh_token.is_empty();
+    let access_token = minted.access_token;
+    let credential = StoredOAuthCredential {
+        provider: approved.provider.to_string(),
+        client_id: approved.client_id.to_string(),
+        client_secret: approved.client_secret.map(str::to_string),
+        authorization_endpoint: approved.authorization_endpoint.to_string(),
+        token_endpoint: approved.token_endpoint.to_string(),
+        refresh_token,
+        scopes: approved.scopes.to_vec(),
+        expires_at_ms: minted
+            .expires_in
+            .filter(|_| keep_access_token)
+            .map(|seconds| now_ms().saturating_add(seconds.saturating_mul(1000))),
+        access_token: keep_access_token.then(|| access_token.clone()),
+        resource: Some(approved.resource.to_string()),
+    };
+    Ok((credential, access_token))
 }
 
 fn now_ms() -> u64 {
@@ -900,6 +1011,7 @@ mod tests {
                     token_endpoint: token_endpoint.to_string(),
                     refresh_token: "refresh-initial".to_string(),
                     scopes: vec![],
+                    ..Default::default()
                 },
             )
             .await

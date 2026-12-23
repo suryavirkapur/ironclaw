@@ -28,7 +28,8 @@ user ── Telegram/WhatsApp/WebSocket ── ironclawd ingress
 OAuth refresh token ── credentials/oauth.json (0600, host only)
 pending actions ───── credentials/pending-mcp-actions.json (0600, exact arguments, host only)
 routines/follow-ups ─ users/_owner/*.json (0600, atomic host-only stores)
-access tokens ─────── broker memory only, cached until 60 seconds before expiry
+access tokens ─────── broker memory only, cached until 60 seconds before expiry (kept in
+                       oauth.json when the provider issues no refresh token)
 ```
 
 Farm agents keep their existing manifest-based MCP authorization. Personal grants live in host
@@ -96,6 +97,43 @@ sensitive actions. Ironclaw currently implements its own channel confirmation bu
 implement MCP form elicitation, so a write can still be refused by Google's server even after the
 Ironclaw `YES <code>` step. The `/mcp/v1self` endpoints omit some such tools. Use the self-hosted
 option when you need reliable send/delete/update behavior through Ironclaw confirmations.
+
+## Add any other MCP server by asking
+
+In the owner's direct chat, send the server's URL: "add this MCP: https://mcp.example.com/mcp".
+The assistant's `mcp_servers` tool then:
+
+1. asks the server for its tools; if none are protected, it is live from the next message;
+2. otherwise finds the server's authorization server, registers Ironclaw as a client (dynamic
+   client registration, PKCE), and replies with a link to approve;
+3. finishes when the browser lands on `http://127.0.0.1:<server.port>/oauth/callback`. On a phone
+   that page cannot load: copy its full address and paste it into the chat instead.
+
+Tools the server marks `readOnlyHint` run directly; every other tool goes into `confirm`. "Don't ask
+me before X" moves one to direct after a `YES <code>`. Asking to remove the server also deletes its
+stored sign-in. Servers without client registration need an access token ("connect with token …").
+Links work once, for 30 minutes, and do not survive a daemon restart. If a provider issues no
+refresh token, the assistant says so when the sign-in expires and offers a new link.
+
+The result is an ordinary `[[assistant.mcp]]` entry in the config file.
+
+## The assistant's settings as an MCP server
+
+The daemon serves its own settings tools at `http://127.0.0.1:<server.port>/mcp`, so another agent
+on the same computer can reconfigure the assistant with the tools its owner's chat has:
+`settings_get`, `settings_set`, `settings_undo`, `mcp_servers`, and with a linked WhatsApp account
+`whatsapp_chats`, `whatsapp_chat_set`, `whatsapp_group_join`. Nothing else is exposed.
+
+Requests need the bearer token from `<users_root>/_owner/harness-mcp-token.json` (mode `0600`,
+created on first start; delete it and restart to replace it):
+
+```bash
+claude mcp add --transport http ironclaw http://127.0.0.1:9938/mcp \
+  --header "Authorization: Bearer $(jq -r . users/_owner/harness-mcp-token.json)"
+```
+
+Changes that widen access (owner numbers, host permissions, tools that stop asking first) are only
+prepared; they take effect when the owner answers `YES <code>` in their own chat.
 
 ## Create Google OAuth credentials
 
@@ -215,10 +253,9 @@ Semantics:
   scopes requested during `auth connect` and are not separately enforced by Ironclaw.
 - `credential` is a logical name, not a token. Never place an access or refresh token in TOML.
 
-Ironclaw currently exposes `mcp_call` as a generic host tool rather than importing each MCP
-server's `tools/list` schemas into the planner. Use conservative tool names, test them yourself,
-and give the assistant stable facts it needs in arguments (especially the Google account email for
-the self-hosted Workspace server). This does not weaken enforcement: the host allowlist and
+Ironclaw exposes `mcp_call` as a generic host tool; the prompt lists tool names only, and the
+assistant looks up descriptions and input schemas with `mcp_tools`. Give it the stable facts it
+needs in arguments (especially the Google account email for the self-hosted Workspace server). This does not weaken enforcement: the host allowlist and
 confirmation policy are applied before every network call.
 
 The static environment-token path remains available for non-OAuth MCP servers or controlled
@@ -318,9 +355,10 @@ must confirm it; routine/model output itself is not authorization and is never f
 Routine output is appended to a durable host-wide owner-notification outbox at
 `<users_root>/_owner/notifications.json`. There is no separate sender task. Telegram and linked-
 device WhatsApp channel loops drain that outbox from their existing `background_tick` and send it to
-the owner conversation they already know: the Telegram owner chat or the WhatsApp self-chat. The
-linked-device channel seeds the self-chat from the linked account identity, so proactive output does
-not depend on an active agent turn or a prior inbound message in the current process.
+the owner conversation: the Telegram owner chat or the WhatsApp home chat. The home chat is the direct
+chat with `whatsapp.home_chat`, or with the first of `whatsapp.owner_numbers`; without either it is
+the linked account's self-chat. It is opened when needed, so proactive output does not depend on a
+prior inbound message in the current process.
 
 When `delivery_channel` is set, only that owner channel drains the outbox. When it is omitted, the
 running owner channels share one host-wide delivery lock; exactly one channel acknowledges each

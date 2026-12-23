@@ -760,7 +760,7 @@ pub(crate) fn routine_public_json(config: &HostConfig, routine: &Routine) -> ser
 }
 
 pub(crate) fn spawn_routine_scheduler(
-    state: AppState,
+    mut state: AppState,
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -769,6 +769,7 @@ pub(crate) fn spawn_routine_scheduler(
         loop {
             tokio::select! {
                 _ = tick.tick() => {
+                    state.refresh_settings();
                     match run_routine_tick(&state).await {
                         Ok(0) => {}
                         Ok(count) => tracing::info!(count, "assistant routines completed"),
