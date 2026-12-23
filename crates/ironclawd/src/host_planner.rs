@@ -255,7 +255,9 @@ ironclawd daemon on the owner's own computer; do not claim to be in a VM or on a
     if has_bash && policy.allow_bash {
         text.push_str(&format!(
             " bash runs real commands on the owner's computer (timeout {}s{}). Use it to answer \
-questions about this machine, such as disk space, OS, processes or files.",
+questions about this machine, such as disk space, OS, processes or files. Commands get no input, so \
+use non-interactive flags. For anything that may outlast the timeout, start it in the background \
+with `nohup <command> > <log file> 2>&1 &`, tell the user it is running, and read the log later.",
             policy.command_timeout_seconds.max(1),
             if policy.unrestricted_commands {
                 ""
@@ -266,6 +268,9 @@ questions about this machine, such as disk space, OS, processes or files.",
     } else {
         text.push_str(" There is no shell or code execution for you in this mode; only the tools you were given exist.");
     }
+    text.push_str(
+        " Tools you were not given, such as schedule_job or code_exec, do not exist in this mode.",
+    );
     if tool_specs.iter().any(|spec| spec.name == "computer") {
         text.push_str(
             " You can use the owner's desktop with the computer tool: take a screenshot first, act \
@@ -561,6 +566,34 @@ pub(crate) async fn execute_whatsapp_react_tool(
     }
 }
 
+/// Send a host file to the chat this turn belongs to.
+async fn publish_host_artifact(
+    state: &AppState,
+    user_id: &str,
+    ctx: &HostReactionContext<'_>,
+    input: &str,
+) -> (bool, String) {
+    let policy = permissions::host_tool_policy_for_agent(&state.host_config, user_id);
+    let artifact =
+        match host_tools::load_artifact(user_id, input, &policy, ctx.channel.max_upload_bytes())
+            .await
+        {
+            Ok(artifact) => artifact,
+            Err(err) => return (false, err),
+        };
+    match ctx
+        .channel
+        .send_artifact(ctx.conversation_id, &artifact, ctx.default_reply)
+        .await
+    {
+        Ok(()) => (true, format!("sent {} to the chat", artifact.filename)),
+        Err(err) => (
+            false,
+            format!("sending {} failed: {err}", artifact.filename),
+        ),
+    }
+}
+
 pub(crate) async fn run_host_turn(
     state: &AppState,
     user_id: &str,
@@ -637,6 +670,13 @@ pub(crate) async fn run_host_turn(
                         }
                         Err(err) => (false, err),
                     }
+                }
+            } else if tool == "publish_artifact" {
+                match reaction_ctx {
+                    Some(ctx) if allowed_tools.iter().any(|t| t == "publish_artifact") => {
+                        publish_host_artifact(state, user_id, ctx, &input).await
+                    }
+                    _ => (false, "tool not allowed: publish_artifact".to_string()),
                 }
             } else if tool == "whatsapp_react" {
                 if !allowed_tools.iter().any(|t| t == "whatsapp_react") {

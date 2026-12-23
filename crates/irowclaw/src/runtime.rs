@@ -1150,7 +1150,7 @@ fn safe_artifact_path(raw: &str) -> Result<PathBuf, IrowclawError> {
     Ok(safe)
 }
 
-fn artifact_mime_type(filename: &str) -> Option<&'static str> {
+pub fn artifact_mime_type(filename: &str) -> Option<&'static str> {
     let lower = filename.to_ascii_lowercase();
     if lower.ends_with(".png") {
         Some("image/png")

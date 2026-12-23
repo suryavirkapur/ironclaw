@@ -333,7 +333,24 @@ where
         if let Err(err) = channel.on_message_received(&incoming).await {
             tracing::debug!("{} receipt/presence update failed: {err}", channel.name());
         }
-        let handled = handle_incoming_with_typing(&state, &channel, session, &incoming).await;
+        let handled = tokio::select! {
+            handled = handle_incoming_with_typing(&state, &channel, session, &incoming) => handled,
+            () = wait_for_shutdown(&mut shutdown) => {
+                tracing::warn!("{}: shutdown interrupted a turn", channel.name());
+                // Nobody asked in an unaddressed group message; stop quietly.
+                if incoming.group_addressed != Some(false) {
+                    let _ = session.append_assistant_message(INTERRUPTED_TURN_REPLY, now_ms().unwrap_or(0));
+                    let _ = channel
+                        .send_text(
+                            &session.conversation_id,
+                            INTERRUPTED_TURN_REPLY,
+                            incoming.reply.as_ref(),
+                        )
+                        .await;
+                }
+                break;
+            }
+        };
         crate::memory_upkeep::after_channel_turn(&state, session).await;
         if let Err(err) = handled {
             tracing::error!("{} message handling failed: {err}", channel.name());
@@ -350,6 +367,17 @@ where
     }
 
     Ok(())
+}
+
+/// Sent when the daemon stops mid-turn, so a request never just goes silent.
+const INTERRUPTED_TURN_REPLY: &str =
+    "I was restarted before I could finish this. Please send it again.";
+
+/// Resolves once shutdown is requested. Never resolves if the sender is gone.
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    if shutdown.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// The model answers exactly this to send nothing.
@@ -774,6 +802,7 @@ async fn handle_channel_text_once<C: Channel>(
         {
             host_allowed_tools.push("whatsapp_react".to_string());
         }
+        host_allowed_tools.push("publish_artifact".to_string());
         let mut turn_text = incoming_agent_text(incoming);
         if let Some(upload) = incoming.upload.as_ref() {
             let staged = host_workspace_root(&session.user_id)
@@ -2455,6 +2484,74 @@ mod tests {
         assert!(session.transport.is_none());
         assert_eq!(session.transport_failures, 1);
         assert!(session.next_transport_retry_ms > 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_mid_turn_tells_the_user() {
+        struct OneMessageChannel {
+            incoming: Option<IncomingMessage>,
+            recorder: RecordingChannel,
+        }
+
+        #[async_trait::async_trait]
+        impl Channel for OneMessageChannel {
+            fn name(&self) -> &'static str {
+                "whatsapp"
+            }
+            fn burst_window(&self) -> std::time::Duration {
+                std::time::Duration::ZERO
+            }
+            async fn recv(&mut self) -> Option<IncomingMessage> {
+                match self.incoming.take() {
+                    Some(message) => Some(message),
+                    None => std::future::pending().await,
+                }
+            }
+            async fn send_text(
+                &self,
+                conversation_id: &str,
+                text: &str,
+                reply: Option<&ReplyReference>,
+            ) -> Result<(), IronclawError> {
+                self.recorder.send_text(conversation_id, text, reply).await
+            }
+            fn is_allowed(&self, _sender_id: &str) -> bool {
+                true
+            }
+        }
+
+        std::env::set_var("OPENAI_API_KEY", "channel-test-api-key");
+        // Accepts the model request and never answers, so the turn stays busy.
+        let model = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind model stub");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config = common::config::HostConfig::default_for_local(temp.path().join("users"));
+        config.execution_mode = common::config::HostExecutionMode::HostOnly;
+        config.security.allowed_channels = vec!["whatsapp".to_string()];
+        config.llm.base_url = format!("http://{}/v1", model.local_addr().expect("addr"));
+        let state = AppState::new(config).expect("app state");
+        let recorder = RecordingChannel::default();
+        let sent = recorder.sent.clone();
+        let channel = OneMessageChannel {
+            incoming: Some(chat_message("chat", "sender", "do something long", 1)),
+            recorder,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn(run_channel_loop(state, channel, shutdown_rx));
+        let _connection = tokio::time::timeout(std::time::Duration::from_secs(20), model.accept())
+            .await
+            .expect("turn reached the model")
+            .expect("accept");
+        shutdown_tx.send(true).expect("shutdown");
+        tokio::time::timeout(std::time::Duration::from_secs(5), running)
+            .await
+            .expect("loop stops promptly")
+            .expect("join")
+            .expect("loop result");
+        let sent = sent.lock().expect("sent lock");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, INTERRUPTED_TURN_REPLY);
     }
 
     #[tokio::test]

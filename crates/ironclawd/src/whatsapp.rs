@@ -113,13 +113,22 @@ fn was_sent_by_bot(id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Start the WhatsApp bot and return the client + incoming message receiver.
+/// A running linked-device session.
+pub struct WhatsAppConnection {
+    pub client: Arc<Client>,
+    pub messages: mpsc::Receiver<IncomingWhatsAppMessage>,
+    /// Becomes true when the client has stopped for good: logged out, replaced
+    /// by another session, or crashed. Ordinary drops reconnect by themselves.
+    pub stopped: watch::Receiver<bool>,
+}
+
+/// Start the WhatsApp bot and return the running session.
 ///
 /// On first run a QR code is printed to the terminal for pairing.
 /// Subsequent runs restore the session from the SQLite database.
 pub async fn start_whatsapp_bot(
     config: &HostWhatsAppConfig,
-) -> Result<(Arc<Client>, mpsc::Receiver<IncomingWhatsAppMessage>), IronclawError> {
+) -> Result<WhatsAppConnection, IronclawError> {
     if !config.auth_method.eq_ignore_ascii_case("md5") {
         return Err(IronclawError::new(format!(
             "unsupported whatsapp auth method: {}",
@@ -302,8 +311,15 @@ pub async fn start_whatsapp_bot(
 
     // Spawn the bot event loop in the background and keep its completion observable.
     let handle = bot.spawn();
+    let (stopped_tx, stopped) = watch::channel(false);
     tokio::spawn(async move {
-        match handle.await {
+        let outcome = handle.await;
+        // Do not sit out the pairing timeout if the client already gave up.
+        let _ = auth_tx.send(AuthState::PairFailed(format!(
+            "whatsapp client stopped: {outcome:?}"
+        )));
+        let _ = stopped_tx.send(true);
+        match outcome {
             whatsapp_rust::bot::BotRunOutcome::Completed(reason) => {
                 tracing::info!("whatsapp bot run completed: {reason:?}");
             }
@@ -352,7 +368,11 @@ pub async fn start_whatsapp_bot(
         }
     }
 
-    Ok((client, rx))
+    Ok(WhatsAppConnection {
+        client,
+        messages: rx,
+        stopped,
+    })
 }
 
 fn group_turn(

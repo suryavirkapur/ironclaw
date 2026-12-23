@@ -281,6 +281,19 @@ pub(crate) fn add_owner_assistant_tools(state: &AppState, agent_id: &str, tools:
     }
 }
 
+/// Tools implemented only by the guest runtime. Offering them without a guest
+/// makes the model retry calls that can never work. Channels that can carry
+/// attachments add `publish_artifact` back for their own turns.
+const GUEST_ONLY_TOOL_NAMES: [&str; 7] = [
+    "code_exec",
+    "tool_install",
+    "tool_call",
+    "schedule_job",
+    "list_jobs",
+    "browser_action",
+    "publish_artifact",
+];
+
 /// In host-only mode there is no guest, so whether `bash` is offered to the
 /// owner assistant and to WhatsApp contacts comes from the host permission
 /// tiers, not the guest config. Other agents keep their historic tool set.
@@ -288,6 +301,7 @@ pub(crate) fn apply_host_only_shell(state: &AppState, agent_id: &str, tools: &mu
     if state.execution_mode != RuntimeExecutionMode::HostOnly {
         return;
     }
+    tools.retain(|tool| !GUEST_ONLY_TOOL_NAMES.contains(&tool.as_str()));
     let tiered = agent_id == whatsapp_default_agent(&state.host_config)
         || agent_id.starts_with("whatsapp-contact-")
         || agent_id.starts_with("whatsapp-group-");
@@ -433,6 +447,9 @@ mod main_tests {
         });
         let owner_tools = allowed_tools_for_agent(&state, "owner");
         assert!(owner_tools.iter().any(|tool| tool == "bash"));
+        for guest_only in GUEST_ONLY_TOOL_NAMES {
+            assert!(!owner_tools.iter().any(|tool| tool == guest_only));
+        }
         let contact_tools = allowed_tools_for_agent(&state, "whatsapp-contact-15551234567");
         assert!(!contact_tools.iter().any(|tool| tool == "bash"));
 

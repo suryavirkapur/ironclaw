@@ -227,8 +227,6 @@ pub(crate) fn host_workspace_root(user_id: &str) -> Result<PathBuf, String> {
 }
 
 async fn run_bash(cwd: &Path, cmd: &str, policy: &HostToolPolicy) -> Result<String, String> {
-    use tokio::process::Command;
-
     if !policy.allow_bash {
         return Err("bash not allowed for this role".to_string());
     }
@@ -238,29 +236,180 @@ async fn run_bash(cwd: &Path, cmd: &str, policy: &HostToolPolicy) -> Result<Stri
         }
     }
 
-    let output = match tokio::time::timeout(
-        std::time::Duration::from_secs(policy.command_timeout_seconds.max(1)),
-        Command::new("bash")
-            .arg("-lc")
-            .arg(cmd)
-            .current_dir(cwd)
-            .output(),
+    run_shell(
+        cwd,
+        cmd,
+        Duration::from_secs(policy.command_timeout_seconds.max(1)),
     )
     .await
-    {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return Err(format!("bash failed: {e}")),
-        Err(_) => return Err("bash timed out".to_string()),
-    };
-    let mut out = String::new();
-    out.push_str(&String::from_utf8_lossy(&output.stdout));
-    out.push_str(&String::from_utf8_lossy(&output.stderr));
+}
 
-    if output.status.success() {
-        Ok(out)
-    } else {
-        Err(out)
+/// Most output kept from one command stream; the rest is read and dropped so
+/// a chatty command neither blocks on a full pipe nor fills memory.
+const MAX_CAPTURED_STREAM_BYTES: usize = 1024 * 1024;
+/// How long to keep reading after the shell exits. A job it left running in
+/// the background can hold the pipes open for as long as it lives.
+const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+/// Kills a command's whole process group unless it was disarmed, so a timed
+/// out or cancelled turn leaves no stray children behind.
+struct ProcessGroupGuard(Option<i32>);
+
+impl ProcessGroupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
     }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0 {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pgid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+}
+
+type CapturedStream = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+
+fn capture_stream<R>(stream: Option<R>) -> (CapturedStream, tokio::task::JoinHandle<()>)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    use tokio::io::AsyncReadExt as _;
+
+    let captured = CapturedStream::default();
+    let sink = captured.clone();
+    let reader = tokio::spawn(async move {
+        let Some(mut stream) = stream else { return };
+        let mut chunk = [0u8; 8192];
+        while let Ok(read) = stream.read(&mut chunk).await {
+            if read == 0 {
+                break;
+            }
+            if let Ok(mut kept) = sink.lock() {
+                let room = MAX_CAPTURED_STREAM_BYTES.saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..read.min(room)]);
+            }
+        }
+    });
+    (captured, reader)
+}
+
+async fn run_shell(cwd: &Path, cmd: &str, timeout: Duration) -> Result<String, String> {
+    use std::process::Stdio;
+
+    let mut child = tokio::process::Command::new("bash")
+        .arg("-lc")
+        .arg(cmd)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("bash failed: {e}"))?;
+    let mut group = ProcessGroupGuard(child.id().and_then(|pid| i32::try_from(pid).ok()));
+    let (stdout, mut stdout_reader) = capture_stream(child.stdout.take());
+    let (stderr, mut stderr_reader) = capture_stream(child.stderr.take());
+
+    let status = tokio::time::timeout(timeout, child.wait()).await;
+    match &status {
+        // The shell finished on its own: anything it backgrounded may live on.
+        Ok(_) => group.disarm(),
+        Err(_) => drop(group),
+    }
+    let _ = tokio::time::timeout(OUTPUT_DRAIN_GRACE, async {
+        let _ = (&mut stdout_reader).await;
+        let _ = (&mut stderr_reader).await;
+    })
+    .await;
+    stdout_reader.abort();
+    stderr_reader.abort();
+
+    let mut out = String::new();
+    for stream in [stdout, stderr] {
+        if let Ok(bytes) = stream.lock() {
+            out.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    match status {
+        Ok(Ok(status)) if status.success() => Ok(out),
+        // Lead with the status: long output is truncated at the end.
+        Ok(Ok(status)) => Err(format!("{status}\n{out}")),
+        Ok(Err(e)) => Err(format!("bash failed: {e}")),
+        Err(_) => Err(format!(
+            "bash timed out after {}s and was stopped. Output so far:\n{out}",
+            timeout.as_secs()
+        )),
+    }
+}
+
+/// Load a file the assistant wants to send to the chat. Returns the
+/// attachment; reading follows the same path policy as `file_read`.
+pub async fn load_artifact(
+    user_id: &str,
+    input: &str,
+    policy: &HostToolPolicy,
+    max_bytes: u64,
+) -> Result<common::proto::ironclaw::Artifact, String> {
+    let ws_root = host_workspace_root(user_id)?;
+    load_artifact_in(&ws_root, input, policy, max_bytes).await
+}
+
+async fn load_artifact_in(
+    ws_root: &Path,
+    input: &str,
+    policy: &HostToolPolicy,
+    max_bytes: u64,
+) -> Result<common::proto::ironclaw::Artifact, String> {
+    #[derive(serde::Deserialize)]
+    struct PublishInput {
+        path: String,
+        #[serde(default)]
+        caption: String,
+    }
+
+    let request: PublishInput = serde_json::from_str(input)
+        .map_err(|e| format!("publish_artifact input is invalid: {e}"))?;
+    let path = request.path.trim();
+    if path.is_empty() {
+        return Err("publish_artifact needs a path".to_string());
+    }
+    let full = resolve_file_path(ws_root, path, policy, false)?;
+    let metadata = tokio::fs::metadata(&full)
+        .await
+        .map_err(|e| format!("cannot open {path}: {e}"))?;
+    if !metadata.is_file() {
+        return Err(format!("{path} is not a file"));
+    }
+    if metadata.len() > max_bytes {
+        return Err(format!(
+            "{path} is {} bytes; attachments can be at most {max_bytes} bytes",
+            metadata.len()
+        ));
+    }
+    let data = tokio::fs::read(&full)
+        .await
+        .map_err(|e| format!("read failed: {e}"))?;
+    let filename = full
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("{path} has no usable file name"))?
+        .to_string();
+    let mime_type = sniff_image_mime(&data)
+        .or_else(|| irowclaw::runtime::artifact_mime_type(&filename))
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    Ok(common::proto::ironclaw::Artifact {
+        filename,
+        mime_type,
+        data,
+        caption: request.caption,
+    })
 }
 
 const NETWORK_COMMAND_PATTERNS: &[&str] = &["curl ", "wget ", "ssh ", "scp ", "nc ", "netcat"];
@@ -620,9 +769,10 @@ fn weather_code_description(code: u8) -> &'static str {
 mod tests {
     use super::{
         blocked_bash_pattern_for_policy, domain_is_allowed, file_read_with_policy,
-        file_write_with_policy, format_weather_response, requested_weather_cities, run_bash,
-        HostToolPolicy,
+        file_write_with_policy, format_weather_response, load_artifact_in,
+        requested_weather_cities, run_bash, run_shell, HostToolPolicy,
     };
+    use std::time::Duration;
 
     fn blocked_bash_pattern(cmd: &str) -> Option<&'static str> {
         blocked_bash_pattern_for_policy(cmd, false)
@@ -756,12 +906,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bash_reports_exit_status_and_output() {
+        let root = temp_root("bash-status");
+        let err = run_shell(
+            &root,
+            "echo out; echo bad >&2; exit 3",
+            Duration::from_secs(10),
+        )
+        .await
+        .expect_err("non-zero exit");
+        assert_eq!(err, "exit status: 3\nout\nbad\n");
+    }
+
+    #[tokio::test]
+    async fn bash_does_not_wait_for_background_jobs() {
+        let root = temp_root("bash-background");
+        let started = std::time::Instant::now();
+        let out = run_shell(
+            &root,
+            "(sleep 3; touch survived) & echo started",
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("shell exits at once");
+        assert_eq!(out, "started\n");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(root.join("survived").exists(), "background job was killed");
+    }
+
+    #[tokio::test]
+    async fn bash_timeout_kills_children_and_keeps_partial_output() {
+        let root = temp_root("bash-kill");
+        let err = run_shell(
+            &root,
+            "echo before; (sleep 3; touch leaked) | cat",
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("timeout");
+        assert!(err.contains("before"), "{err}");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!root.join("leaked").exists(), "child outlived the timeout");
+    }
+
+    #[tokio::test]
+    async fn cancelled_bash_turn_kills_the_command() {
+        let root = temp_root("bash-cancel");
+        let run = run_shell(&root, "sleep 2; touch leaked", Duration::from_secs(20));
+        assert!(tokio::time::timeout(Duration::from_millis(500), run)
+            .await
+            .is_err());
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!root.join("leaked").exists());
+    }
+
+    #[tokio::test]
+    async fn artifacts_are_loaded_within_policy_and_size() {
+        let root = temp_root("artifact");
+        std::fs::write(root.join("report.pdf"), b"%PDF-1.7").expect("write");
+        let policy = HostToolPolicy::sandboxed_default();
+        let input = r#"{"path":"report.pdf","caption":"Here"}"#;
+        let artifact = load_artifact_in(&root, input, &policy, 100)
+            .await
+            .expect("artifact");
+        assert_eq!(artifact.filename, "report.pdf");
+        assert_eq!(artifact.mime_type, "application/pdf");
+        assert_eq!(artifact.caption, "Here");
+        assert!(load_artifact_in(&root, input, &policy, 3)
+            .await
+            .expect_err("too large")
+            .contains("at most 3 bytes"));
+        assert!(
+            load_artifact_in(&root, r#"{"path":"/etc/passwd"}"#, &policy, 100_000)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn bash_command_timeout_is_configurable() {
         let root = temp_root("bash-timeout");
         let mut policy = HostToolPolicy::sandboxed_default();
         policy.command_timeout_seconds = 1;
         let timed_out = run_bash(&root, "sleep 1.2; echo done", &policy).await;
-        assert_eq!(timed_out.err().as_deref(), Some("bash timed out"));
+        assert!(timed_out
+            .err()
+            .is_some_and(|err| err.starts_with("bash timed out after 1s")));
 
         policy.command_timeout_seconds = 2;
         let completed = run_bash(&root, "sleep 1.2; echo done", &policy).await;

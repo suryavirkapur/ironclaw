@@ -4,18 +4,20 @@ use crate::storage::MAX_INBOUND_FILE_BYTES;
 use crate::whatsapp::{
     markdown_to_whatsapp, send_whatsapp_artifact, send_whatsapp_message_with_reply,
     send_whatsapp_reaction, send_whatsapp_typing, start_whatsapp_bot, IncomingWhatsAppMessage,
+    WhatsAppConnection,
 };
 use common::config::HostWhatsAppConfig;
 use common::proto::ironclaw::Artifact;
 use std::path::Path as StdPath;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use wacore_binary::jid::{Jid, JidExt};
 use whatsapp_rust::Client;
 
 pub(crate) struct WhatsAppChannel {
     client: Arc<Client>,
     rx: mpsc::Receiver<IncomingWhatsAppMessage>,
+    stopped: watch::Receiver<bool>,
     config: HostWhatsAppConfig,
     /// User keys (phone number and LID) of the linked account, used to tell the
     /// owner's self-chat apart from contacts. Empty until the client reports them.
@@ -26,22 +28,19 @@ pub(crate) struct WhatsAppChannel {
 
 impl WhatsAppChannel {
     pub(crate) async fn start(config: HostWhatsAppConfig) -> Result<Self, IronclawError> {
-        let (client, rx) = start_whatsapp_bot(&config).await?;
-        Ok(Self::new(client, rx, config))
-    }
-
-    pub(crate) fn new(
-        client: Arc<Client>,
-        rx: mpsc::Receiver<IncomingWhatsAppMessage>,
-        config: HostWhatsAppConfig,
-    ) -> Self {
-        Self {
+        let WhatsAppConnection {
             client,
-            rx,
+            messages,
+            stopped,
+        } = start_whatsapp_bot(&config).await?;
+        Ok(Self {
+            client,
+            rx: messages,
+            stopped,
             config,
             own_user_keys: std::sync::Mutex::new(Vec::new()),
             owner_conversations: std::sync::Mutex::new(std::collections::HashSet::new()),
-        }
+        })
     }
 
     async fn refresh_own_user_keys(&self) {
@@ -75,6 +74,23 @@ impl WhatsAppChannel {
             .lock()
             .map(|keys| crate::state::whatsapp_is_self_chat(conversation_id, &keys))
             .unwrap_or(false)
+    }
+}
+
+/// The next message, or `None` once the client has stopped for good. Ending
+/// the channel ends the daemon, so its supervisor can start a fresh session
+/// instead of leaving a process that looks alive but hears nothing.
+async fn next_message<T>(
+    messages: &mut mpsc::Receiver<T>,
+    stopped: &mut watch::Receiver<bool>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        message = messages.recv() => message,
+        _ = stopped.wait_for(|stopped| *stopped) => {
+            tracing::error!("whatsapp: client stopped permanently; ending the channel");
+            None
+        }
     }
 }
 
@@ -133,7 +149,7 @@ impl Channel for WhatsAppChannel {
     }
 
     async fn recv(&mut self) -> Option<IncomingMessage> {
-        let incoming = self.rx.recv().await?;
+        let incoming = next_message(&mut self.rx, &mut self.stopped).await?;
         self.refresh_own_user_keys().await;
         if incoming.from_owner {
             if let Ok(mut owners) = self.owner_conversations.lock() {
@@ -473,6 +489,16 @@ fn seeded_whatsapp_conversation_ids(users_root: &StdPath, user_id: &str) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stopped_client_ends_the_channel_after_queued_messages() {
+        let (tx, mut messages) = mpsc::channel::<u8>(2);
+        let (stopped_tx, mut stopped) = watch::channel(false);
+        tx.send(1).await.expect("queue");
+        stopped_tx.send(true).expect("stop");
+        assert_eq!(next_message(&mut messages, &mut stopped).await, Some(1));
+        assert_eq!(next_message(&mut messages, &mut stopped).await, None);
+    }
 
     #[test]
     fn whatsapp_error_is_short_single_line_and_useful() {

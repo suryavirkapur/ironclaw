@@ -50,6 +50,14 @@ cargo run -p ironclawd -- --whatsapp
 # or, with an explicit config:
 cargo run -p ironclawd -- --config configs/ironclawd.whatsapp.toml
 
+run as a service
+scripts/install-assistant-service.sh [config.toml]
+installs a systemd user service (ironclaw-assistant) from the release build. it restarts
+after crashes, permanent whatsapp disconnects and reboots. a daemon started from a terminal
+or an agent session dies with it; do not run both on the same session. run
+`loginctl enable-linger` once so the service also runs while you are logged out.
+rerun the script after code changes.
+
 qr login flow
 1. start ironclawd with whatsapp enabled
 2. wait for terminal qr rendering
