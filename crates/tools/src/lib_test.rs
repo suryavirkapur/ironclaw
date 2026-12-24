@@ -3,9 +3,6 @@ use super::{
     Tool, ToolCallTool, ToolInstallTool, ToolRegistry,
 };
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
 fn temp_workspace(name: &str) -> std::path::PathBuf {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -274,6 +271,24 @@ fn browser_tool_rejects_unsafe_command() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Create an executable script. A child process writes it: if this process held
+/// it open for writing, a test starting a program at that moment would inherit
+/// the handle and running the script would fail with "text file busy".
+#[cfg(unix)]
+pub(crate) fn write_program(path: &std::path::Path, script: &str) {
+    use std::io::Write;
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(script.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
 #[cfg(unix)]
 #[test]
 fn browser_tool_wraps_agent_browser_with_guardrails() {
@@ -281,18 +296,14 @@ fn browser_tool_wraps_agent_browser_with_guardrails() {
     let script_path = root.join("fake-agent-browser.sh");
     let args_path = root.join("browser-args.txt");
     let home_path = root.join("browser-home.txt");
-    std::fs::write(
+    write_program(
         &script_path,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s\n' \"$@\" > \"{}\"\nprintf '%s' \"$HOME\" > \"{}\"\nprintf '{{\"success\":true}}'\n",
             args_path.display(),
             home_path.display()
         ),
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&script_path, perms).unwrap();
+    );
 
     let browser = BrowserAutomationTool::with_executable(
         script_path.display().to_string(),
@@ -332,15 +343,13 @@ fn browser_action_tool_navigate_converts_correctly() {
     let root = temp_workspace("browser-action-nav");
     let script_path = root.join("fake-browser.sh");
     let args_path = root.join("browser-args.txt");
-    std::fs::write(
+    write_program(
         &script_path,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s\n' \"$@\" > \"{}\"\nprintf '{{\"success\":true}}'\n",
             args_path.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let tool =
         BrowserActionTool::with_executable(script_path.display().to_string(), root.clone(), vec![]);
@@ -363,15 +372,13 @@ fn browser_action_tool_snapshot_interactive_converts_correctly() {
     let root = temp_workspace("browser-action-snap");
     let script_path = root.join("fake-browser.sh");
     let args_path = root.join("browser-args.txt");
-    std::fs::write(
+    write_program(
         &script_path,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s\n' \"$@\" > \"{}\"\nprintf '{{\"success\":true}}'\n",
             args_path.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let tool =
         BrowserActionTool::with_executable(script_path.display().to_string(), root.clone(), vec![]);
@@ -395,15 +402,13 @@ fn browser_action_tool_click_converts_correctly() {
     let root = temp_workspace("browser-action-click");
     let script_path = root.join("fake-browser.sh");
     let args_path = root.join("browser-args.txt");
-    std::fs::write(
+    write_program(
         &script_path,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s\n' \"$@\" > \"{}\"\nprintf '{{\"success\":true}}'\n",
             args_path.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let tool =
         BrowserActionTool::with_executable(script_path.display().to_string(), root.clone(), vec![]);

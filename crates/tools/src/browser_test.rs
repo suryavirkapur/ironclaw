@@ -1,5 +1,4 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use crate::Tool;
@@ -43,8 +42,7 @@ fi
 
 echo '<html><body>allowed fetch</body></html>'
 "#;
-    assert!(fs::write(&path, script).is_ok());
-    assert!(fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).is_ok());
+    crate::lib_test::write_program(&path, script);
     path
 }
 
