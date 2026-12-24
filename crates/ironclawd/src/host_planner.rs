@@ -742,7 +742,14 @@ async fn run_host_steps(
                 Some(observations),
             )
             .await
-            .map_err(|err| IronclawError::new(format!("agent step failed: {err}")))?;
+            .map_err(|err| {
+                let message = format!("agent step failed: {err}");
+                if observations.is_empty() {
+                    IronclawError::model_unreachable(message)
+                } else {
+                    IronclawError::new(message)
+                }
+            })?;
 
         let calls = match plan {
             ToolPlan::Answer { text } => return Ok(text),

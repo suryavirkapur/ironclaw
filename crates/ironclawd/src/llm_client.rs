@@ -144,6 +144,22 @@ impl std::fmt::Display for LlmClientError {
 
 impl std::error::Error for LlmClientError {}
 
+/// "error sending request" says nothing without the DNS, TLS or timeout error
+/// underneath it.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        let detail = error.to_string();
+        if !text.contains(&detail) {
+            text.push_str(": ");
+            text.push_str(&detail);
+        }
+        cause = error.source();
+    }
+    text
+}
+
 impl LlmClientError {
     fn new(message: impl Into<String>) -> Self {
         Self {
@@ -249,7 +265,7 @@ impl LlmClient {
             ProviderBackend::Responses(client) => client.complete(request).await,
             ProviderBackend::Anthropic(client) => client.complete(request).await,
         };
-        result.map_err(|error| LlmClientError::new(error.to_string()))
+        result.map_err(|error| LlmClientError::new(with_causes(&error)))
     }
 
     pub async fn plan_tool_or_answer(

@@ -14,6 +14,9 @@ pub(crate) const MORNING_BRIEF_ROUTINE_ID: &str = "assistant-preset-morning-brie
 pub(crate) const EVENING_WRAP_ROUTINE_ID: &str = "assistant-preset-evening-wrap";
 pub(crate) const PRESET_ROUTINE_PREFIX: &str = "assistant-preset-";
 const LATE_DELIVERY_GRACE_MS: i64 = 60_000;
+/// While the model cannot be reached, try a missed run this often, this long.
+const RETRY_INTERVAL_MS: i64 = 5 * 60_000;
+const RETRY_WINDOW_MS: i64 = 12 * 60 * 60_000;
 const CRON_LOOKAHEAD_YEARS: i64 = 5;
 const ROUTINE_TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
@@ -50,6 +53,9 @@ pub(crate) struct Routine {
     pub status: String,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// When a run that is being retried was originally due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrying_since_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +63,12 @@ pub(crate) struct ClaimedRoutine {
     pub routine: Routine,
     pub scheduled_at_ms: i64,
     pub late: bool,
+}
+
+impl ClaimedRoutine {
+    fn too_old_to_retry(&self, retry_ms: i64) -> bool {
+        retry_ms - self.scheduled_at_ms > RETRY_WINDOW_MS
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -113,6 +125,7 @@ impl RoutineStore {
             last_finished_at_ms: None,
             status: "active".to_string(),
             last_error: None,
+            retrying_since_ms: None,
         };
         self.upsert_replacing(routine)
     }
@@ -169,12 +182,13 @@ impl RoutineStore {
             if matches!(routine.status.as_str(), "completed" | "running") {
                 continue;
             }
-            let Some(due_ms) = routine.next_run_at_ms else {
+            let Some(next_ms) = routine.next_run_at_ms else {
                 continue;
             };
-            if due_ms > now_ms {
+            if next_ms > now_ms {
                 continue;
             }
+            let due_ms = routine.retrying_since_ms.take().unwrap_or(next_ms);
             match &routine.schedule {
                 RoutineSchedule::At { .. } => {
                     routine.next_run_at_ms = None;
@@ -229,6 +243,44 @@ impl RoutineStore {
             routine.status = if ok { "active" } else { "failed" }.to_string();
         }
         self.write_file(&file)
+    }
+
+    /// Run a claimed occurrence again soon, because the model could not be
+    /// reached. Returns whether it will be; not if the next regular run is
+    /// about to happen anyway or it has been failing for too long.
+    fn retry_later(
+        &self,
+        claim: &ClaimedRoutine,
+        error: &str,
+        now_ms: i64,
+    ) -> Result<bool, String> {
+        let retry_ms = now_ms + RETRY_INTERVAL_MS;
+        if claim.too_old_to_retry(retry_ms) {
+            return Ok(false);
+        }
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| "routine store lock poisoned")?;
+        let mut file = self.read_file()?;
+        let Some(routine) = file
+            .routines
+            .iter_mut()
+            .find(|routine| routine.id == claim.routine.id)
+        else {
+            return Ok(false);
+        };
+        if routine.next_run_at_ms.is_some_and(|next| next <= retry_ms) {
+            return Ok(false);
+        }
+        routine.next_run_at_ms = Some(retry_ms);
+        routine.retrying_since_ms = Some(claim.scheduled_at_ms);
+        routine.status = "active".to_string();
+        routine.last_error = Some(error.to_string());
+        routine.last_finished_at_ms = Some(now_ms);
+        routine.updated_at_ms = now_ms;
+        self.write_file(&file)?;
+        Ok(true)
     }
 
     /// Reset occurrences whose claim was persisted but whose execution did not
@@ -299,6 +351,7 @@ impl RoutineStore {
                 desired.last_finished_at_ms = existing.last_finished_at_ms;
                 desired.status = existing.status.clone();
                 desired.last_error = existing.last_error.clone();
+                desired.retrying_since_ms = existing.retrying_since_ms;
                 desired.created_at_ms = existing.created_at_ms;
             }
             *existing = desired;
@@ -401,6 +454,7 @@ fn sync_one_preset(
         last_finished_at_ms: None,
         status: "active".to_string(),
         last_error: None,
+        retrying_since_ms: None,
     })
 }
 
@@ -833,10 +887,13 @@ async fn execute_claimed_routine(state: &AppState, claim: &ClaimedRoutine) -> Re
     )
     .await
     {
-        Ok(result) => result.map_err(|err| err.to_string()),
-        Err(_) => Err(format!(
-            "routine turn timed out after {} seconds",
-            ROUTINE_TURN_TIMEOUT.as_secs()
+        Ok(result) => result.map_err(|err| (err.to_string(), err.is_model_unreachable())),
+        Err(_) => Err((
+            format!(
+                "routine turn timed out after {} seconds",
+                ROUTINE_TURN_TIMEOUT.as_secs()
+            ),
+            false,
         )),
     };
     let finished_at_ms = now_ms_i64()?;
@@ -885,16 +942,37 @@ async fn execute_claimed_routine(state: &AppState, claim: &ClaimedRoutine) -> Re
                 }
             }
         }
-        Err(err) => {
+        Err((err, model_unreachable)) => {
             let concise = err.chars().take(500).collect::<String>();
-            let _ = state.owner_notifications.enqueue(
-                &format!(
+            let retrying = model_unreachable
+                && state
+                    .routine_store
+                    .retry_later(claim, &concise, finished_at_ms)?;
+            // One message per outage, not one per attempt.
+            let already_told = model_unreachable
+                && claim.routine.last_error.is_some()
+                && !claim.too_old_to_retry(finished_at_ms + RETRY_INTERVAL_MS);
+            let told = if retrying {
+                format!(
+                    "I can't reach my AI model right now, so `{}` is late. I'll keep trying and send it when I can.",
+                    claim.routine.description
+                )
+            } else {
+                format!(
                     "Scheduled routine `{}` failed: {}",
                     claim.routine.description, concise
-                ),
-                &format!("routine:{}", claim.routine.id),
-                finished_at_ms,
-            );
+                )
+            };
+            if !already_told {
+                let _ = state.owner_notifications.enqueue(
+                    &told,
+                    &format!("routine:{}", claim.routine.id),
+                    finished_at_ms,
+                );
+            }
+            if retrying {
+                return Err(err);
+            }
             state.routine_store.record_result(
                 &claim.routine.id,
                 false,
@@ -1245,6 +1323,7 @@ mod tests {
 
 #[cfg(test)]
 mod main_tests {
+    use super::{now_ms_i64, run_routine_tick, RETRY_INTERVAL_MS, RETRY_WINDOW_MS};
     use crate::state::AppState;
 
     #[tokio::test]
@@ -1302,18 +1381,26 @@ mod main_tests {
             .is_empty());
     }
 
-    #[tokio::test]
-    async fn scheduled_routine_executes_owner_turn_and_queues_proactive_output() {
-        use axum::{extract::State as AxumState, routing::post, Json, Router};
+    /// Assistant whose model answers "Routine briefing output", or fails while
+    /// `down` is set. Returns the requests the model saw.
+    async fn state_with_model(
+        down: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> (
+        tempfile::TempDir,
+        AppState,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        use axum::{http::StatusCode, routing::post, Json, Router};
 
-        async fn chat_completion(
-            AxumState(requests): AxumState<
-                std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
-            >,
-            Json(payload): Json<serde_json::Value>,
-        ) -> Json<serde_json::Value> {
-            requests.lock().unwrap().push(payload);
-            Json(serde_json::json!({
+        std::env::set_var("OPENAI_API_KEY", "test-only-api-key");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let answer = move |Json(payload): Json<serde_json::Value>| async move {
+            if down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            seen.lock().unwrap().push(payload);
+            Ok(Json(serde_json::json!({
                 "id": "chatcmpl-test",
                 "object": "chat.completion",
                 "created": 1,
@@ -1326,14 +1413,9 @@ mod main_tests {
                     "finish_reason": "stop"
                 }],
                 "usage": {"prompt_tokens": 1, "total_tokens": 2}
-            }))
-        }
-
-        std::env::set_var("OPENAI_API_KEY", "test-only-api-key");
-        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let router = Router::new()
-            .route("/v1/chat/completions", post(chat_completion))
-            .with_state(requests.clone());
+            })))
+        };
+        let router = Router::new().route("/v1/chat/completions", post(answer));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock llm");
@@ -1354,7 +1436,65 @@ mod main_tests {
         config.llm.api = common::config::HostLlmApi::ChatCompletions;
         config.assistant.agent = Some("owner".to_string());
         config.assistant.timezone = "UTC".to_string();
-        let state = AppState::new(config.clone()).expect("assistant app state");
+        let state = AppState::new(config).expect("assistant app state");
+        (directory, state, requests)
+    }
+
+    #[tokio::test]
+    async fn a_brief_missed_in_an_outage_is_sent_afterwards_with_one_warning() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let down = std::sync::Arc::new(AtomicBool::new(true));
+        let (_directory, state, _) = state_with_model(down.clone()).await;
+        let store = &state.routine_store;
+        let now = now_ms_i64().expect("now");
+        store
+            .create_user_routine(&state.host_config, "daily", "0 0 1 1 *", "p", "Brief", now)
+            .expect("create");
+        let regular = store.list().expect("list")[0].next_run_at_ms.expect("next");
+        let make_due = |at_ms: i64| {
+            let mut file = store.read_file().expect("read");
+            file.routines[0].next_run_at_ms = Some(at_ms);
+            store.write_file(&file).expect("write");
+        };
+        let due = now - 1_000;
+        make_due(due);
+        for _ in 0..3 {
+            run_routine_tick(&state).await.expect_err("model is down");
+            let routine = store.list().expect("list").remove(0);
+            assert_eq!(routine.retrying_since_ms, Some(due));
+            let next = routine.next_run_at_ms.expect("next");
+            assert!(next >= now + RETRY_INTERVAL_MS && next < regular);
+            assert_eq!(run_routine_tick(&state).await, Ok(0), "waits in between");
+            make_due(now);
+        }
+        let told = state.owner_notifications.pending().expect("pending");
+        assert_eq!(told.len(), 1);
+        assert!(told[0].text.contains("I'll keep trying"));
+
+        down.store(false, Ordering::SeqCst);
+        assert_eq!(run_routine_tick(&state).await, Ok(1));
+        let told = state.owner_notifications.pending().expect("pending");
+        assert_eq!(told.len(), 2);
+        assert!(told[1].text.contains("Routine briefing output"));
+        let routine = store.list().expect("list").remove(0);
+        assert_eq!(routine.next_run_at_ms, Some(regular));
+        assert_eq!(routine.retrying_since_ms, None);
+        assert_eq!(routine.last_error, None);
+
+        // After half a day it gives up, and says so.
+        down.store(true, Ordering::SeqCst);
+        make_due(now - RETRY_WINDOW_MS);
+        run_routine_tick(&state).await.expect_err("model is down");
+        let routine = store.list().expect("list").remove(0);
+        assert_eq!(routine.next_run_at_ms, Some(regular));
+        let told = state.owner_notifications.pending().expect("pending");
+        assert!(told[2].text.contains("failed"));
+    }
+
+    #[tokio::test]
+    async fn scheduled_routine_executes_owner_turn_and_queues_proactive_output() {
+        let (_directory, state, requests) = state_with_model(Default::default()).await;
+        let config = state.host_config.clone();
 
         let now = crate::routines::now_ms_i64().expect("now");
         let due = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now - 120_000)

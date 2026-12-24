@@ -503,6 +503,7 @@ impl RuntimeExecutionMode {
 #[derive(Debug)]
 pub(crate) struct IronclawError {
     message: String,
+    model_unreachable: bool,
 }
 
 impl std::fmt::Display for IronclawError {
@@ -517,7 +518,21 @@ impl IronclawError {
     pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            model_unreachable: false,
         }
+    }
+
+    /// The model failed before the agent did anything, so running the whole
+    /// turn again later is safe.
+    pub(crate) fn model_unreachable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            model_unreachable: true,
+        }
+    }
+
+    pub(crate) fn is_model_unreachable(&self) -> bool {
+        self.model_unreachable
     }
 }
 
