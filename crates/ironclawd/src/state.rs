@@ -90,7 +90,11 @@ impl AppState {
             )
             .map_err(|err| IronclawError::new(format!("MCP gateway init failed: {err}")))?,
         );
-        let mcp_sign_ins = Arc::new(mcp_admin::SignIns::new().map_err(IronclawError::new)?);
+        let owner_state_dir = config.storage.users_root.join("_owner");
+        let mcp_sign_ins = Arc::new(
+            mcp_admin::SignIns::open(owner_state_dir.join("mcp-sign-ins.json"))
+                .map_err(IronclawError::new)?,
+        );
         let pending_action_path = config
             .credentials
             .store
@@ -180,7 +184,6 @@ impl AppState {
                 .map_err(|err| {
                     IronclawError::new(format!("farm artifact store init failed: {err}"))
                 })?;
-        let owner_state_dir = config.storage.users_root.join("_owner");
         let routine_store = Arc::new(
             routines::RoutineStore::open(&owner_state_dir.join("routines.json"))
                 .map_err(|err| IronclawError::new(format!("routine store init failed: {err}")))?,

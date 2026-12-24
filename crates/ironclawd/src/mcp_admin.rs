@@ -9,9 +9,11 @@ use crate::oauth::{
     generate_oauth_state, generate_pkce_pair, html_escape, redeem_sign_in, validate_https_endpoint,
     ApprovedSignIn, StoredOAuthCredential,
 };
+use crate::private_store::{read_private_json, write_private_json};
 use crate::settings::Change;
 use crate::settings_tools::{ask_owner, HARNESS};
 use crate::state::AppState;
+use crate::storage::now_ms;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
@@ -19,15 +21,18 @@ use common::config::HostMcpGrant;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) const CALLBACK_PATH: &str = "/oauth/callback";
-const SIGN_IN_LIFETIME: Duration = Duration::from_secs(30 * 60);
+/// Owners open links hours later, often from another device.
+const SIGN_IN_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_OPEN_SIGN_INS: usize = 16;
 const TOOL_LIST_BUDGET_CHARS: usize = 7_000;
 
 /// A link the owner has been given and not used yet.
+#[derive(Clone, Deserialize, Serialize)]
 struct SignIn {
     id: String,
     url: String,
@@ -38,46 +43,67 @@ struct SignIn {
     verifier: String,
     resource: String,
     scopes: Vec<String>,
-    opened: Instant,
+    opened_ms: u64,
 }
 
-/// Open sign-ins by their unguessable `state` value. They live in memory: a
-/// restart just means asking for a new link.
+impl SignIn {
+    fn expired(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.opened_ms) >= SIGN_IN_LIFETIME_MS
+    }
+}
+
+/// Open sign-ins by their unguessable `state` value, in an owner-only file so
+/// a link still works after a restart.
 pub(crate) struct SignIns {
     client: reqwest::Client,
+    path: PathBuf,
     open: Mutex<HashMap<String, SignIn>>,
 }
 
 impl SignIns {
-    pub fn new() -> Result<Self, String> {
+    pub fn open(path: PathBuf) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(|err| format!("sign-in HTTP client failed: {err}"))?;
+        // Losing these only costs the owner a new link, so never block startup.
+        let open = read_private_json(&path)
+            .unwrap_or_else(|err| {
+                tracing::warn!("open sign-ins could not be read: {err}");
+                None
+            })
+            .unwrap_or_default();
         Ok(Self {
             client,
-            open: Mutex::new(HashMap::new()),
+            path,
+            open: Mutex::new(open),
         })
     }
 
     fn add(&self, state: String, sign_in: SignIn) -> Result<(), String> {
+        let now = now_ms().map_err(|err| err.to_string())?;
         let mut open = self.open.lock().unwrap_or_else(|err| err.into_inner());
-        open.retain(|_, known| known.opened.elapsed() < SIGN_IN_LIFETIME && known.id != sign_in.id);
-        if open.len() >= MAX_OPEN_SIGN_INS {
+        let mut next = open.clone();
+        next.retain(|_, known| !known.expired(now) && known.id != sign_in.id);
+        if next.len() >= MAX_OPEN_SIGN_INS {
             return Err("too many sign-ins are waiting; finish one first".to_string());
         }
-        open.insert(state, sign_in);
+        next.insert(state, sign_in);
+        write_private_json(&self.path, &next)?;
+        *open = next;
         Ok(())
     }
 
     /// Each link works once.
     fn take(&self, state: &str) -> Option<SignIn> {
-        self.open
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .remove(state)
-            .filter(|sign_in| sign_in.opened.elapsed() < SIGN_IN_LIFETIME)
+        let now = now_ms().ok()?;
+        let mut open = self.open.lock().unwrap_or_else(|err| err.into_inner());
+        let sign_in = open.remove(state)?;
+        if let Err(err) = write_private_json(&self.path, &*open) {
+            tracing::warn!("used sign-in could not be forgotten on disk: {err}");
+        }
+        (!sign_in.expired(now)).then_some(sign_in)
     }
 }
 
@@ -243,7 +269,7 @@ async fn connect(state: &AppState, input: ServersInput) -> Result<Json, String> 
                 "instructions": "Nothing is connected yet. Send the owner this exact link to open \
             and approve. On this computer it then finishes by itself and they get a message. On a phone the last \
             page (127.0.0.1) will not load: ask them to copy that page's full address and paste it here, then \
-            call mcp_servers with action finish and callback set to it. The link works for 30 minutes.",
+            call mcp_servers with action finish and callback set to it. The link works for 24 hours.",
             }))
         }
         Err(DiscoverError::Failed(err)) => Err(format!("connecting to {url} failed: {err}")),
@@ -472,7 +498,7 @@ pub(crate) async fn describe_tools(
         .join("\n"))
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct AuthorizationServer {
     #[serde(default)]
     issuer: String,
@@ -609,7 +635,7 @@ async fn begin_sign_in(
             verifier: pkce.verifier,
             resource,
             scopes,
-            opened: Instant::now(),
+            opened_ms: now_ms().map_err(|err| err.to_string())?,
         },
     )?;
     Ok(link.to_string())
@@ -1032,6 +1058,45 @@ mod tests {
         assert!(!state.mcp_gateway.has_personal_grants("owner"));
         let broker = state.mcp_gateway.credentials();
         assert_eq!(broker.access_token("mcp-my-things").await, Ok(None));
+    }
+
+    #[test]
+    fn links_last_a_day_across_restarts_and_work_once() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("mcp-sign-ins.json");
+        let now = now_ms().expect("clock");
+        let sign_in = |id: &str, age_ms: u64| SignIn {
+            id: id.to_string(),
+            url: String::new(),
+            authorization_server: AuthorizationServer::default(),
+            client_id: String::new(),
+            client_secret: None,
+            redirect_uri: String::new(),
+            verifier: "secret".to_string(),
+            resource: String::new(),
+            scopes: Vec::new(),
+            opened_ms: now - age_ms,
+        };
+        let before = SignIns::open(path.clone()).expect("open");
+        let hours = 60 * 60 * 1000;
+        before
+            .add("fresh".to_string(), sign_in("a", 23 * hours))
+            .expect("add");
+        before
+            .add("stale".to_string(), sign_in("b", 25 * hours))
+            .expect("add");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("file").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let after = SignIns::open(path.clone()).expect("reopen");
+        assert_eq!(after.take("fresh").expect("still works").verifier, "secret");
+        assert!(after.take("stale").is_none());
+        let again = SignIns::open(path).expect("reopen");
+        assert!(again.take("fresh").is_none(), "single use");
     }
 
     #[test]

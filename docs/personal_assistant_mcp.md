@@ -112,7 +112,7 @@ The assistant's `mcp_servers` tool then:
 Tools the server marks `readOnlyHint` run directly; every other tool goes into `confirm`. "Don't ask
 me before X" moves one to direct after a `YES <code>`. Asking to remove the server also deletes its
 stored sign-in. Servers without client registration need an access token ("connect with token …").
-Links work once, for 30 minutes, and do not survive a daemon restart. If a provider issues no
+Links work once, for 24 hours, and survive a daemon restart. If a provider issues no
 refresh token, the assistant says so when the sign-in expires and offers a new link.
 
 The result is an ordinary `[[assistant.mcp]]` entry in the config file.
