@@ -124,7 +124,7 @@ pub(crate) async fn create_channel_session_transport(
 ) -> Result<Box<dyn common::transport::Transport>, IronclawError> {
     if state.local_guest && state.execution_mode != RuntimeExecutionMode::HostOnly {
         return Err(IronclawError::new(
-            "Firecracker required for guest tool execution",
+            "A sandbox (Firecracker or bubblewrap) is required for guest tool execution",
         ));
     }
     let (vm_instance, guest_transport) = start_vm_pair(state, user_id, runtime_id).await?;
@@ -535,7 +535,10 @@ mod main_tests {
         );
         assert_eq!(
             guest_tools,
-            Some("Firecracker required for Telegram tool execution".to_string())
+            Some(
+                "A sandbox (Firecracker or bubblewrap) is required for Telegram tool execution"
+                    .to_string()
+            )
         );
 
         let guest_autonomous = crate::channel::channel_firecracker_requirement_error(
@@ -545,7 +548,10 @@ mod main_tests {
         );
         assert_eq!(
             guest_autonomous,
-            Some("Firecracker required for Telegram tool execution".to_string())
+            Some(
+                "A sandbox (Firecracker or bubblewrap) is required for Telegram tool execution"
+                    .to_string()
+            )
         );
 
         let host_only = crate::channel::channel_firecracker_requirement_error(

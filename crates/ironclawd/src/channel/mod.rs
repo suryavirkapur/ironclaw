@@ -1641,7 +1641,9 @@ pub(crate) fn channel_firecracker_requirement_error(
             "telegram" => "Telegram",
             other => other,
         };
-        Some(format!("Firecracker required for {label} tool execution"))
+        Some(format!(
+            "A sandbox (Firecracker or bubblewrap) is required for {label} tool execution"
+        ))
     } else {
         None
     }
@@ -1966,7 +1968,7 @@ mod tests {
                 "whatsapp"
             )
             .as_deref(),
-            Some("Firecracker required for WhatsApp tool execution")
+            Some("A sandbox (Firecracker or bubblewrap) is required for WhatsApp tool execution")
         );
     }
 

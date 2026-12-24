@@ -128,7 +128,7 @@ pub(crate) async fn execute_requested_host_tool(
             &request.input,
             host_allowed_tools,
             history,
-            active_task_id.is_none(),
+            active_task_id,
         )
         .await
     } else if is_owner_assistant_tool(&request.tool) {

@@ -67,7 +67,7 @@ IRONCLAWD_CONFIG=configs/ironclawd.telegram.toml \
 ```
 
 Wait for `telegram loop started` in the logs, then send the bot a message. On its first
-reply it reports `running in firecracker vm`; subsequent replies are produced through the
+reply it reports `running in a sandbox`; subsequent replies are produced through the
 sandboxed guest. Runtime data, offsets, and transcripts stay under the ignored `data/`
 directory. PNG and JPEG artifacts published by the guest are delivered with Telegram's
 `sendPhoto`; SVG and PDF artifacts use `sendDocument`.

@@ -1,5 +1,7 @@
 pub mod agent;
 pub mod auth_transport;
+#[cfg(target_os = "linux")]
+pub mod bubblewrap;
 pub mod cgroup;
 pub mod codec;
 pub mod config;

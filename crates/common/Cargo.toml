@@ -11,7 +11,7 @@ prost = "*"
 serde = { version = "*", features = ["derive"] }
 serde_json = "*"
 thiserror = "*"
-tokio = { version = "*", features = ["macros", "rt", "sync", "io-util", "net", "time"] }
+tokio = { version = "*", features = ["macros", "rt", "sync", "io-util", "net", "time", "process"] }
 tracing = "*"
 tracing-subscriber = { version = "*", features = ["env-filter", "fmt"] }
 url = "=2.5.8"

@@ -18,6 +18,18 @@ async fn main() -> Result<(), irowclaw::runtime::IrowclawError> {
         eprintln!("irowclaw: logging init failed: {err}");
     }
 
+    // Bubblewrap sandbox: the host listens on a socket mounted into it.
+    #[cfg(unix)]
+    if let Some(path) = std::env::var_os("IRONCLAW_SOCKET") {
+        let stream = tokio::net::UnixStream::connect(&path)
+            .await
+            .map_err(|err| {
+                irowclaw::runtime::IrowclawError::new(format!("connect to the host failed: {err}"))
+            })?;
+        let transport = common::stream_transport::StreamTransport::new(stream);
+        return irowclaw::runtime::run_with_transport(transport, config_path).await;
+    }
+
     // Firecracker best path: guest connects to host over vsock.
     // Firecracker reserves CID 2 for the host.
     let use_vsock = std::env::var("IRONCLAW_VSOCK")

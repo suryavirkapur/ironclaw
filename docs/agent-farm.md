@@ -56,6 +56,29 @@ packable as both the `core-agent-memory` Rust crate and the `@ironclaw/core-agen
 N-API package. The guest build disables model downloads and uses FTS5; standalone consumers may
 enable the default embeddings feature for local 384-dimensional vector search.
 
+## Training traces
+
+Every task an agent works on is saved, once it ends, as one line of
+`<users_root>/_farm/traces/<agent_id>/trajectories.jsonl`: the agent's role and skill, the task's
+final state, how many steps failed, and the whole exchange as OpenAI fine-tuning `messages`. They
+exist to train a narrower model per role later:
+
+```bash
+jq -c 'select(.outcome == "completed" and .planner == "llm") | {messages}' trajectories.jsonl
+```
+
+Common access-key formats are blanked out and fields are cut at 16,384 characters, but the files
+otherwise contain whatever the agent saw. They are readable only by the daemon's user, never leave
+the computer, and are never pruned; delete them whenever you like.
+
+```toml
+[traces]
+tasks = true   # delegated work
+chats = false  # conversations, briefs and check-ins; personal, so off by default
+```
+
+The owner can change both by asking the assistant.
+
 ## Control-plane API
 
 Production-facing control-plane routes require a bearer identity. Tokens are supplied through host

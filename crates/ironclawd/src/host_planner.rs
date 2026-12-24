@@ -11,7 +11,7 @@ use crate::host_tools_impl::execute_requested_host_tool;
 use crate::llm_client::ConversationMessage;
 use crate::state::{personal_assistant_agent, AppState, IronclawError};
 use crate::storage::{load_memory_block, now_ms};
-use crate::{assistant, computer, host_tools, permissions, skills};
+use crate::{assistant, computer, host_tools, permissions, skills, traces};
 
 pub(crate) const MEMORY_RETRIEVAL_LIMIT: usize = 10;
 
@@ -23,22 +23,80 @@ pub(crate) async fn host_plan_tool_response(
     raw_request: &str,
     allowed_tools: &[String],
     history: Option<&[ConversationMessage]>,
-    allow_direct_a2a_shortcut: bool,
+    active_task_id: Option<&str>,
 ) -> Result<String, String> {
     let request = decode_host_plan_request(raw_request);
-    if request.observations.is_empty() {
-        if allow_direct_a2a_shortcut {
-            if let Some(plan) =
-                deterministic_a2a_plan(&state.farm(), user_id, &request.user_text, allowed_tools)
-            {
-                return tool_plan_to_json(&plan);
-            }
+    let started_ms = now_ms().unwrap_or(0);
+    let mut system = String::new();
+    let shortcut = guest_shortcut(state, user_id, &request, allowed_tools, active_task_id);
+    let planner = if shortcut.is_some() {
+        "shortcut"
+    } else {
+        "llm"
+    };
+    let plan = match shortcut {
+        Some(plan) => Ok(plan),
+        None => {
+            plan_guest_step(
+                state,
+                user_id,
+                &request,
+                allowed_tools,
+                history,
+                &mut system,
+            )
+            .await
         }
-    } else if let Some(plan) = deterministic_await_a2a_plan(&request.observations, allowed_tools) {
-        return tool_plan_to_json(&plan);
-    }
+    };
+    traces::record(
+        state,
+        &traces::Turn {
+            agent_id: user_id,
+            task_id: active_task_id,
+            started_ms,
+            planner,
+            system: &system,
+            history,
+            user: &request.user_text,
+            steps: &request.observations,
+            result: match &plan {
+                Ok(ToolPlan::Answer { text }) => Some(Ok(text)),
+                Ok(_) => None,
+                Err(err) => Some(Err(err)),
+            },
+        },
+    );
+    tool_plan_to_json(&plan?)
+}
 
-    let mut memory_block = load_memory_block(
+/// Steps obvious enough to skip the model.
+fn guest_shortcut(
+    state: &AppState,
+    user_id: &str,
+    request: &HostPlanRequest,
+    allowed_tools: &[String],
+    active_task_id: Option<&str>,
+) -> Option<ToolPlan> {
+    if !request.observations.is_empty() {
+        return deterministic_await_a2a_plan(&request.observations, allowed_tools);
+    }
+    if active_task_id.is_some() {
+        return None;
+    }
+    deterministic_a2a_plan(&state.farm(), user_id, &request.user_text, allowed_tools)
+}
+
+/// Ask the model for a guest agent's next step. `system` receives the context
+/// it was given.
+async fn plan_guest_step(
+    state: &AppState,
+    user_id: &str,
+    request: &HostPlanRequest,
+    allowed_tools: &[String],
+    history: Option<&[ConversationMessage]>,
+    system: &mut String,
+) -> Result<ToolPlan, String> {
+    *system = load_memory_block(
         state,
         user_id,
         &request.user_text,
@@ -47,45 +105,35 @@ pub(crate) async fn host_plan_tool_response(
     .map_err(|err| format!("memory retrieval failed: {err}"))?;
     let prompt_context = agent_prompt_context(state, user_id);
     if !prompt_context.is_empty() {
-        memory_block.push_str("\n\n");
-        memory_block.push_str(&prompt_context);
+        system.push_str("\n\n");
+        system.push_str(&prompt_context);
     }
-    memory_block.push_str("\n\n");
-    memory_block.push_str(GUEST_EXECUTION_ENVIRONMENT);
+    system.push_str("\n\n");
+    system.push_str(GUEST_EXECUTION_ENVIRONMENT);
     const HOST_PLANNER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
     let tool_specs = tool_specs_for_agent(state, user_id, allowed_tools);
     let planning = state.llm_client.plan_tool_or_answer(
         &request.user_text,
         &tool_specs,
-        Some(memory_block.as_str()),
+        Some(system.as_str()),
         history,
         Some(&request.observations),
     );
-    let plan = match tokio::time::timeout(HOST_PLANNER_TIMEOUT, planning).await {
-        Err(_) => {
-            return Err(format!(
-                "host planner timed out after {} seconds",
-                HOST_PLANNER_TIMEOUT.as_secs()
-            ));
+    match tokio::time::timeout(HOST_PLANNER_TIMEOUT, planning).await {
+        Err(_) => Err(format!(
+            "host planner timed out after {} seconds",
+            HOST_PLANNER_TIMEOUT.as_secs()
+        )),
+        Ok(Ok(plan)) => Ok(plan),
+        // GuestTools mode should remain usable even when no LLM key is configured.
+        // Fall back to a deterministic stub answer instead of failing the whole guest loop.
+        Ok(Err(err)) if err.to_string().contains("missing openai_api_key") => {
+            Ok(ToolPlan::Answer {
+                text: format!("stub: {}", request.user_text.trim()),
+            })
         }
-        Ok(result) => match result {
-            Ok(plan) => plan,
-            Err(err) => {
-                // GuestTools mode should remain usable even when no LLM key is configured.
-                // Fall back to a deterministic stub answer instead of failing the whole guest loop.
-                let msg = err.to_string();
-                if msg.contains("missing openai_api_key") {
-                    ToolPlan::Answer {
-                        text: format!("stub: {}", request.user_text.trim()),
-                    }
-                } else {
-                    return Err(format!("host plan failed: {err}"));
-                }
-            }
-        },
-    };
-
-    tool_plan_to_json(&plan)
+        Ok(Err(err)) => Err(format!("host plan failed: {err}")),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -308,7 +356,7 @@ attached, and the picture is shown to you. Never say you cannot see images.",
 
 pub(crate) const GUEST_EXECUTION_ENVIRONMENT: &str =
     "Execution environment: sandboxed. Local tools (shell, \
-files, browser, code) run inside an isolated Firecracker microVM on the owner's computer; \
+files, browser, code) run inside your own isolated sandbox on the owner's computer; \
 personal integrations such as mail and calendar are brokered by the host.";
 
 pub(crate) fn is_owner_assistant_identity(config: &HostConfig, agent_id: &str) -> bool {
@@ -626,7 +674,55 @@ pub(crate) async fn run_host_turn(
         memory_block.push_str("\n\n");
         memory_block.push_str(&crate::settings_tools::prompt_context(&state.host_config));
     }
+    let started_ms = now_ms().unwrap_or(0);
     let mut observations = Vec::new();
+    let result = run_host_steps(
+        state,
+        user_id,
+        allowed_tools,
+        &tool_specs,
+        user_text,
+        &memory_block,
+        history,
+        reaction_ctx,
+        &mut observations,
+    )
+    .await;
+    let error = result.as_ref().err().map(ToString::to_string);
+    traces::record(
+        state,
+        &traces::Turn {
+            agent_id: user_id,
+            task_id: None,
+            started_ms,
+            planner: "llm",
+            system: &memory_block,
+            history,
+            user: user_text,
+            steps: &observations,
+            result: Some(match (&result, &error) {
+                (Ok(answer), _) => Ok(answer),
+                (Err(_), error) => Err(error.as_deref().unwrap_or_default()),
+            }),
+        },
+    );
+    result
+}
+
+/// The loop of one host turn: ask the model, run the tools it picked, repeat
+/// until it answers. `observations` collects the steps taken.
+#[allow(clippy::too_many_arguments)]
+async fn run_host_steps(
+    state: &AppState,
+    user_id: &str,
+    allowed_tools: &[String],
+    tool_specs: &[tools::ToolSpec],
+    user_text: &str,
+    memory_block: &str,
+    history: Option<&[ConversationMessage]>,
+    reaction_ctx: Option<&HostReactionContext<'_>>,
+    observations: &mut Vec<ToolLoopObservation>,
+) -> Result<String, IronclawError> {
     let max_steps = state.host_config.computer.max_turn_steps.max(1);
 
     loop {
@@ -634,16 +730,16 @@ pub(crate) async fn run_host_turn(
         let step_tools: &[tools::ToolSpec] = if observations.len() >= max_steps {
             &[]
         } else {
-            &tool_specs
+            tool_specs
         };
         let plan = state
             .llm_client
             .plan_tool_or_answer(
                 user_text,
                 step_tools,
-                Some(memory_block.as_str()),
+                Some(memory_block),
                 history,
-                Some(&observations),
+                Some(observations),
             )
             .await
             .map_err(|err| IronclawError::new(format!("agent step failed: {err}")))?;

@@ -507,9 +507,9 @@ impl Channel for TelegramChannel {
 
     fn runtime_banner(&self, local_guest: bool) -> Option<&'static str> {
         Some(if local_guest {
-            "tools disabled: firecracker not enabled"
+            "tools disabled: no sandbox enabled"
         } else {
-            "running in firecracker vm"
+            "running in a sandbox"
         })
     }
 

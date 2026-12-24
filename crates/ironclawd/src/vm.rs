@@ -241,7 +241,7 @@ pub(crate) async fn start_vm_pair(
         .await
         .map_err(|err| IronclawError::new(err.to_string()))?;
     tracing::debug!(
-        "channel route user_id={} runtime_id={} event=vm_spawned mode=firecracker",
+        "channel route user_id={} runtime_id={} event=vm_spawned mode=sandbox",
         user_id,
         runtime_id
     );
@@ -262,6 +262,7 @@ pub(crate) fn spawn_farm_task_dispatch(state: AppState, task: FarmTask) {
                 );
             }
         }
+        crate::traces::finish_task(&state, &task.id);
     });
 }
 

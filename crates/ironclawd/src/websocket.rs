@@ -43,10 +43,10 @@ pub(crate) async fn ws_handler(
 ) -> Response {
     state.refresh_settings();
     if state.local_guest || state.execution_mode == RuntimeExecutionMode::HostOnly {
-        tracing::warn!("websocket denied: Firecracker guest execution is required");
+        tracing::warn!("websocket denied: sandboxed guest execution is required");
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            "Firecracker guest execution is required",
+            "Sandboxed guest execution (Firecracker or bubblewrap) is required",
         )
             .into_response();
     }

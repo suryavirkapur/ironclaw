@@ -254,6 +254,7 @@ pub(crate) fn merge_live(running: &HostConfig, file: HostConfig) -> HostConfig {
     next.computer = file.computer;
     next.memory = file.memory;
     next.skills = file.skills;
+    next.traces = file.traces;
     next
 }
 

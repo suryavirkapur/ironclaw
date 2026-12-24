@@ -33,6 +33,7 @@ mod state;
 mod storage;
 #[cfg(test)]
 mod test_support;
+mod traces;
 mod vm;
 mod websocket;
 mod whatsapp;

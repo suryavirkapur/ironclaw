@@ -21,3 +21,6 @@ tokio-vsock = "*"
 toml = "*"
 tracing = "*"
 tools = { path = "../tools" }
+
+[dev-dependencies]
+tempfile = "*"

@@ -1,4 +1,4 @@
-use common::config::{HostConfig, HostExecutionMode};
+use common::config::{HostConfig, HostExecutionMode, SandboxBackend};
 #[cfg(feature = "firecracker")]
 use common::firecracker::{FirecrackerManager, FirecrackerManagerConfig};
 use common::firecracker::{StubVmManager, VmManager};
@@ -13,7 +13,7 @@ use crate::soul_guard::soul_guard_db_path;
 use crate::storage::{guest_config_path, now_ms, security_db_path};
 use crate::{
     assistant, confirmations, followups, mcp, mcp_admin, oauth, owner_notifications, permissions,
-    routines, settings, whatsapp_cloud,
+    routines, settings, traces, whatsapp_cloud,
 };
 
 #[derive(Clone)]
@@ -34,6 +34,7 @@ pub(crate) struct AppState {
     pub(crate) farm_registry: Arc<RwLock<FarmRegistry>>,
     pub(crate) farm_tasks: TaskLedger,
     pub(crate) farm_artifacts: farm::ArtifactStore,
+    pub(crate) traces: Arc<traces::TraceStore>,
     pub(crate) control_plane_authorizer: Arc<security::ControlPlaneAuthorizer>,
     pub(crate) ws_tickets: Arc<std::sync::Mutex<HashMap<String, WsTicketRecord>>>,
     pub(crate) mcp_gateway: Arc<mcp::McpGateway>,
@@ -123,10 +124,18 @@ impl AppState {
                  firecracker feature",
             ));
         }
-        let local_guest = !firecracker_runtime_enabled;
+        let bubblewrap = config.sandbox.backend == SandboxBackend::Bubblewrap;
+        if bubblewrap && config.firecracker.enabled {
+            return Err(IronclawError::new(
+                "choose one sandbox: [firecracker] enabled = true or [sandbox] backend = \"bubblewrap\"",
+            ));
+        }
+        let local_guest = !firecracker_runtime_enabled && !bubblewrap;
         let guest_config_path = Arc::new(guest_config_path());
         let (guest_allow_bash, guest_allow_browser) = load_guest_tool_flags(&guest_config_path);
-        let (vm_manager, stub_vm_manager) = if firecracker_runtime_enabled {
+        let (vm_manager, stub_vm_manager) = if bubblewrap {
+            (bubblewrap_manager(&config, &guest_config_path)?, None)
+        } else if firecracker_runtime_enabled {
             #[cfg(feature = "firecracker")]
             {
                 let manager = FirecrackerManager::new(FirecrackerManagerConfig {
@@ -184,6 +193,9 @@ impl AppState {
                 .map_err(|err| {
                     IronclawError::new(format!("farm artifact store init failed: {err}"))
                 })?;
+        let traces = Arc::new(traces::TraceStore::new(
+            config.storage.users_root.join("_farm").join("traces"),
+        ));
         let routine_store = Arc::new(
             routines::RoutineStore::open(&owner_state_dir.join("routines.json"))
                 .map_err(|err| IronclawError::new(format!("routine store init failed: {err}")))?,
@@ -231,6 +243,7 @@ impl AppState {
             farm_registry,
             farm_tasks,
             farm_artifacts,
+            traces,
             control_plane_authorizer: Arc::new(control_plane_authorizer),
             ws_tickets: Arc::new(std::sync::Mutex::new(HashMap::new())),
             mcp_gateway,
@@ -433,6 +446,26 @@ pub(crate) fn build_control_plane_authorizer(
         .map_err(|err| IronclawError::new(format!("control-plane auth init failed: {err}")))
 }
 
+#[cfg(target_os = "linux")]
+fn bubblewrap_manager(
+    config: &HostConfig,
+    guest_config: &std::path::Path,
+) -> Result<Arc<dyn VmManager>, IronclawError> {
+    common::bubblewrap::BubblewrapManager::new(&config.sandbox, guest_config.to_path_buf())
+        .map(|manager| Arc::new(manager) as Arc<dyn VmManager>)
+        .map_err(|err| IronclawError::new(err.to_string()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bubblewrap_manager(
+    _config: &HostConfig,
+    _guest_config: &std::path::Path,
+) -> Result<Arc<dyn VmManager>, IronclawError> {
+    Err(IronclawError::new(
+        "the bubblewrap sandbox only works on Linux",
+    ))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RuntimeExecutionMode {
     HostOnly,
@@ -447,7 +480,9 @@ impl RuntimeExecutionMode {
             HostExecutionMode::GuestTools => Self::GuestTools,
             HostExecutionMode::GuestAutonomous => Self::GuestAutonomous,
             HostExecutionMode::Auto => {
-                if config.firecracker.enabled {
+                if config.firecracker.enabled
+                    || config.sandbox.backend == SandboxBackend::Bubblewrap
+                {
                     Self::GuestTools
                 } else {
                     Self::HostOnly

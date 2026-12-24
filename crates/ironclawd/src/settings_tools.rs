@@ -113,6 +113,8 @@ const SETTINGS: &[Setting] = &[
     setting("memory.auto_extract", Kind::Bool, "Learn lasting facts from conversations."),
     setting("memory.extract_every_messages", Kind::Int(1, 100), "Messages between learning passes."),
     setting("memory.summarize_old_turns", Kind::Bool, "Summarize old chat history instead of dropping it."),
+    setting("traces.chats", Kind::Bool, "Save owner and contact conversations on this computer as examples for training a model later."),
+    setting("traces.tasks", Kind::Bool, "Save work delegated to sub-agents as training examples."),
     setting("skills.enabled", Kind::Bool, "Use saved skill playbooks."),
     setting("computer.max_turn_steps", Kind::Int(1, 500), "Most tool steps in one turn."),
     setting("computer.screenshot_max_edge", Kind::Int(640, 4096), "Screenshot size in pixels (longest edge)."),

@@ -23,6 +23,9 @@ That puts `ironclawd`, `ironclaw`, and `ironclaw-app` on your PATH. You also nee
 - `CAP_NET_ADMIN` or root, so the daemon can create TAP devices
 - a reflink-capable filesystem for guest disks (Btrfs, or XFS configured for reflinks)
 
+No KVM, or no wish to build a VM image? On Linux, agents can run in bubblewrap containers
+instead: see [docs/sandboxing.md](docs/sandboxing.md).
+
 Set an OpenRouter-compatible key (the default config calls `https://openrouter.ai/api/v1`):
 
 ```bash
@@ -201,7 +204,7 @@ host-mediated.
 ```
 crates/           Rust workspace
   ironclawd/      host daemon: channels, agent loop, MCP gateway, microVM lifecycle
-  irowclaw/       guest runtime inside the Firecracker microVM
+  irowclaw/       guest runtime inside each agent's sandbox (microVM or bubblewrap)
   common/         config, protocol (protobuf over vsock), shared types
   tools/          built-in guest tools (bash, files, browser, code exec)
   channels/       Telegram / WhatsApp Cloud webhook parsing

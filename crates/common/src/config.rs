@@ -32,6 +32,10 @@ pub struct HostConfig {
     #[serde(default)]
     pub farm: HostFarmConfig,
     #[serde(default)]
+    pub sandbox: HostSandboxConfig,
+    #[serde(default)]
+    pub traces: HostTracesConfig,
+    #[serde(default)]
     pub assistant: HostAssistantConfig,
     #[serde(default)]
     pub credentials: HostCredentialsConfig,
@@ -43,6 +47,51 @@ pub struct HostConfig {
     pub memory: HostMemoryConfig,
     #[serde(default)]
     pub skills: HostSkillsConfig,
+}
+
+/// Which finished turns are saved as training examples.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HostTracesConfig {
+    /// Work delegated to farm agents.
+    pub tasks: bool,
+    /// Conversations, briefs and check-ins: personal, so off by default.
+    pub chats: bool,
+}
+
+impl Default for HostTracesConfig {
+    fn default() -> Self {
+        Self {
+            tasks: true,
+            chats: false,
+        }
+    }
+}
+
+/// Where agents run their own tools when `[firecracker]` is off.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostSandboxConfig {
+    #[serde(default)]
+    pub backend: SandboxBackend,
+    /// The `irowclaw` guest program; found next to the daemon or on `PATH`
+    /// when unset.
+    #[serde(default)]
+    pub guest_bin: Option<PathBuf>,
+    /// Give agents the host's network. Off, they reach the outside only
+    /// through tools the daemon runs for them.
+    #[serde(default)]
+    pub network: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxBackend {
+    /// Firecracker if `[firecracker]` is enabled, otherwise no agent tools.
+    #[default]
+    Auto,
+    /// One bubblewrap container per agent; Linux, no VM image needed.
+    Bubblewrap,
 }
 
 /// Desktop the `computer` tool drives. Unset fields fall back to the
@@ -642,6 +691,9 @@ impl HostConfig {
         if let Some(path) = &self.firecracker.vsock_uds_dir {
             self.firecracker.vsock_uds_dir = Some(resolve_against_root(path, root));
         }
+        if let Some(path) = &self.sandbox.guest_bin {
+            self.sandbox.guest_bin = Some(resolve_against_root(path, root));
+        }
         self.storage.users_root = resolve_against_root(&self.storage.users_root, root);
         if let Some(path) = &self.daemon.pid_file {
             self.daemon.pid_file = Some(resolve_against_root(path, root));
@@ -698,6 +750,8 @@ impl HostConfig {
             gateway: HostGatewayConfig::default(),
             security: HostSecurityConfig::default(),
             farm: HostFarmConfig::default(),
+            sandbox: HostSandboxConfig::default(),
+            traces: HostTracesConfig::default(),
             assistant: HostAssistantConfig::default(),
             credentials: HostCredentialsConfig::default(),
             permissions: HostPermissionsConfig::default(),
