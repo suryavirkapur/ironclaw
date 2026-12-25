@@ -4,6 +4,8 @@ use common::agent::{
 use common::config::HostConfig;
 use farm::FarmTask;
 use serde::Deserialize;
+use std::time::Duration;
+use tokio::time::Instant;
 
 use crate::host_runtime::tool_specs_for_agent;
 use crate::host_tools::truncate_tool_output;
@@ -16,6 +18,14 @@ use crate::{assistant, computer, host_tools, permissions, skills, traces};
 pub(crate) const MEMORY_RETRIEVAL_LIMIT: usize = 10;
 
 pub(crate) const MEMORY_PROMPT_BUDGET_CHARS: usize = 3200;
+
+const NO_MORE_TOOLS: &str = "[You have used up the time or steps you had for tools, and none are \
+left. Give the final answer now, in the form asked for, from what you already found. Say briefly \
+what you didn't get to, and invent nothing.]";
+
+const STOPPED_STEP: &str =
+    "stopped before it finished: out of time. If it was changing something, \
+that may or may not have happened.";
 
 pub(crate) async fn host_plan_tool_response(
     state: &AppState,
@@ -656,6 +666,56 @@ pub(crate) async fn run_host_turn(
     history: Option<&[ConversationMessage]>,
     reaction_ctx: Option<&HostReactionContext<'_>>,
 ) -> Result<String, IronclawError> {
+    run_turn(
+        state,
+        user_id,
+        allowed_tools,
+        user_text,
+        history,
+        reaction_ctx,
+        None,
+    )
+    .await
+}
+
+/// A turn nobody is waiting in a chat for, such as a brief. After `tool_time`
+/// it stops looking things up and answers from what it has.
+pub(crate) async fn run_unattended_turn(
+    state: &AppState,
+    user_id: &str,
+    allowed_tools: &[String],
+    prompt: &str,
+    tool_time: Duration,
+) -> Result<String, IronclawError> {
+    let prompt = format!(
+        "{prompt}\n\n[You have about {} seconds for tools, then you must answer. Make a few quick \
+lookups, several at once where you can. Use lists and overviews from connected servers instead of \
+going through projects, threads or files one by one. If a source is missing, say so and use the \
+others.]",
+        tool_time.as_secs()
+    );
+    let tools_until = Instant::now() + tool_time;
+    run_turn(
+        state,
+        user_id,
+        allowed_tools,
+        &prompt,
+        None,
+        None,
+        Some(tools_until),
+    )
+    .await
+}
+
+async fn run_turn(
+    state: &AppState,
+    user_id: &str,
+    allowed_tools: &[String],
+    user_text: &str,
+    history: Option<&[ConversationMessage]>,
+    reaction_ctx: Option<&HostReactionContext<'_>>,
+    tools_until: Option<Instant>,
+) -> Result<String, IronclawError> {
     let mut memory_block =
         load_memory_block(state, user_id, user_text, MEMORY_PROMPT_BUDGET_CHARS)?;
     let prompt_context = agent_prompt_context(state, user_id);
@@ -685,6 +745,7 @@ pub(crate) async fn run_host_turn(
         &memory_block,
         history,
         reaction_ctx,
+        tools_until,
         &mut observations,
     )
     .await;
@@ -710,7 +771,8 @@ pub(crate) async fn run_host_turn(
 }
 
 /// The loop of one host turn: ask the model, run the tools it picked, repeat
-/// until it answers. `observations` collects the steps taken.
+/// until it answers. After `tools_until` it gets no more tools and whatever is
+/// still running is stopped. `observations` collects the steps taken.
 #[allow(clippy::too_many_arguments)]
 async fn run_host_steps(
     state: &AppState,
@@ -721,35 +783,49 @@ async fn run_host_steps(
     memory_block: &str,
     history: Option<&[ConversationMessage]>,
     reaction_ctx: Option<&HostReactionContext<'_>>,
+    tools_until: Option<Instant>,
     observations: &mut Vec<ToolLoopObservation>,
 ) -> Result<String, IronclawError> {
     let max_steps = state.host_config.computer.max_turn_steps.max(1);
+    let out_of_time = || tools_until.is_some_and(|until| Instant::now() >= until);
 
     loop {
-        // Out of steps: ask for a final answer with no tools left to call.
-        let step_tools: &[tools::ToolSpec] = if observations.len() >= max_steps {
-            &[]
-        } else {
-            tool_specs
+        let step_failed = |err: &dyn std::fmt::Display, first: bool| {
+            let message = format!("agent step failed: {err}");
+            if first {
+                IronclawError::model_unreachable(message)
+            } else {
+                IronclawError::new(message)
+            }
         };
-        let plan = state
-            .llm_client
-            .plan_tool_or_answer(
-                user_text,
-                step_tools,
-                Some(memory_block),
-                history,
-                Some(observations),
-            )
-            .await
-            .map_err(|err| {
-                let message = format!("agent step failed: {err}");
-                if observations.is_empty() {
-                    IronclawError::model_unreachable(message)
-                } else {
-                    IronclawError::new(message)
-                }
-            })?;
+        if out_of_time() || observations.len() >= max_steps {
+            return state
+                .llm_client
+                .answer_without_tools(
+                    user_text,
+                    Some(memory_block),
+                    history,
+                    observations,
+                    NO_MORE_TOOLS,
+                )
+                .await
+                .map_err(|err| step_failed(&err, observations.is_empty()));
+        }
+        let planning = state.llm_client.plan_tool_or_answer(
+            user_text,
+            tool_specs,
+            Some(memory_block),
+            history,
+            Some(observations),
+        );
+        let planned = match tools_until {
+            Some(until) => match tokio::time::timeout_at(until, planning).await {
+                Ok(planned) => planned,
+                Err(_) => continue,
+            },
+            None => planning.await,
+        };
+        let plan = planned.map_err(|err| step_failed(&err, observations.is_empty()))?;
 
         let calls = match plan {
             ToolPlan::Answer { text } => return Ok(text),
@@ -757,80 +833,35 @@ async fn run_host_steps(
             ToolPlan::Tools { calls } => calls,
         };
         for PlannedToolCall { tool, input } in calls {
-            let mut images = Vec::new();
-            let (ok, output) = if tool == "computer" {
-                if !allowed_tools.iter().any(|t| t == "computer") {
-                    (false, "tool not allowed: computer".to_string())
-                } else {
-                    match computer::run_computer_action(&state.host_config.computer, &input).await {
-                        Ok((summary, shots)) => {
-                            images = shots;
-                            (true, summary)
-                        }
-                        Err(err) => (false, err),
-                    }
-                }
-            } else if tool == "view_image" {
-                if !allowed_tools.iter().any(|t| t == "view_image") {
-                    (false, "tool not allowed: view_image".to_string())
-                } else {
-                    let policy =
-                        permissions::host_tool_policy_for_agent(&state.host_config, user_id);
-                    match host_tools::view_image(user_id, &input, &policy).await {
-                        Ok((summary, image)) => {
-                            images.push(image);
-                            (true, summary)
-                        }
-                        Err(err) => (false, err),
-                    }
-                }
-            } else if tools::is_settings_tool(&tool) {
-                if allowed_tools.contains(&tool)
-                    && is_owner_assistant_identity(&state.host_config, user_id)
-                {
-                    match crate::settings_tools::execute(state, &tool, &input).await {
-                        Ok(output) => (true, output),
-                        Err(err) => (false, err),
-                    }
-                } else {
-                    (false, format!("tool not allowed: {tool}"))
-                }
-            } else if tool == "publish_artifact" {
-                match reaction_ctx {
-                    Some(ctx) if allowed_tools.iter().any(|t| t == "publish_artifact") => {
-                        publish_host_artifact(state, user_id, ctx, &input).await
-                    }
-                    _ => (false, "tool not allowed: publish_artifact".to_string()),
-                }
-            } else if tool == "whatsapp_react" {
-                if !allowed_tools.iter().any(|t| t == "whatsapp_react") {
-                    (false, "tool not allowed: whatsapp_react".to_string())
-                } else if let Some(ctx) = reaction_ctx {
-                    execute_whatsapp_react_tool(ctx, &input).await
-                } else {
-                    (
-                        false,
-                        "whatsapp_react is only available inside a WhatsApp channel turn"
-                            .to_string(),
-                    )
-                }
+            let call_id = observations.len() as u64 + 1;
+            let started = Instant::now();
+            let (ok, output, images) = if out_of_time() {
+                (false, "not run: out of time".to_string(), Vec::new())
             } else {
-                let request = common::proto::ironclaw::ToolCallRequest {
-                    call_id: observations.len() as u64 + 1,
-                    tool: tool.clone(),
-                    input: input.clone(),
-                };
-                execute_requested_host_tool(
+                let step = run_host_step(
                     state,
                     user_id,
-                    "host-only",
-                    &request,
                     allowed_tools,
                     history,
-                    None,
-                )
-                .await
+                    reaction_ctx,
+                    call_id,
+                    &tool,
+                    &input,
+                );
+                match tools_until {
+                    Some(until) => tokio::time::timeout_at(until, step)
+                        .await
+                        .unwrap_or_else(|_| (false, STOPPED_STEP.to_string(), Vec::new())),
+                    None => step.await,
+                }
             };
+            tracing::info!(
+                agent_id = %user_id,
+                tool = %tool,
+                ok,
+                ms = started.elapsed().as_millis() as u64,
+                "agent step"
+            );
             observations.push(ToolLoopObservation {
                 iteration: observations.len() + 1,
                 tool,
@@ -841,6 +872,93 @@ async fn run_host_steps(
             });
         }
     }
+}
+
+/// Run one tool the model picked: whether it worked, its output and any images.
+#[allow(clippy::too_many_arguments)]
+async fn run_host_step(
+    state: &AppState,
+    user_id: &str,
+    allowed_tools: &[String],
+    history: Option<&[ConversationMessage]>,
+    reaction_ctx: Option<&HostReactionContext<'_>>,
+    call_id: u64,
+    tool: &str,
+    input: &str,
+) -> (bool, String, Vec<common::agent::ObservedImage>) {
+    let mut images = Vec::new();
+    let (ok, output) = if tool == "computer" {
+        if !allowed_tools.iter().any(|t| t == "computer") {
+            (false, "tool not allowed: computer".to_string())
+        } else {
+            match computer::run_computer_action(&state.host_config.computer, input).await {
+                Ok((summary, shots)) => {
+                    images = shots;
+                    (true, summary)
+                }
+                Err(err) => (false, err),
+            }
+        }
+    } else if tool == "view_image" {
+        if !allowed_tools.iter().any(|t| t == "view_image") {
+            (false, "tool not allowed: view_image".to_string())
+        } else {
+            let policy = permissions::host_tool_policy_for_agent(&state.host_config, user_id);
+            match host_tools::view_image(user_id, input, &policy).await {
+                Ok((summary, image)) => {
+                    images.push(image);
+                    (true, summary)
+                }
+                Err(err) => (false, err),
+            }
+        }
+    } else if tools::is_settings_tool(tool) {
+        if allowed_tools.iter().any(|t| t == tool)
+            && is_owner_assistant_identity(&state.host_config, user_id)
+        {
+            match crate::settings_tools::execute(state, tool, input).await {
+                Ok(output) => (true, output),
+                Err(err) => (false, err),
+            }
+        } else {
+            (false, format!("tool not allowed: {tool}"))
+        }
+    } else if tool == "publish_artifact" {
+        match reaction_ctx {
+            Some(ctx) if allowed_tools.iter().any(|t| t == "publish_artifact") => {
+                publish_host_artifact(state, user_id, ctx, input).await
+            }
+            _ => (false, "tool not allowed: publish_artifact".to_string()),
+        }
+    } else if tool == "whatsapp_react" {
+        if !allowed_tools.iter().any(|t| t == "whatsapp_react") {
+            (false, "tool not allowed: whatsapp_react".to_string())
+        } else if let Some(ctx) = reaction_ctx {
+            execute_whatsapp_react_tool(ctx, input).await
+        } else {
+            (
+                false,
+                "whatsapp_react is only available inside a WhatsApp channel turn".to_string(),
+            )
+        }
+    } else {
+        let request = common::proto::ironclaw::ToolCallRequest {
+            call_id,
+            tool: tool.to_string(),
+            input: input.to_string(),
+        };
+        execute_requested_host_tool(
+            state,
+            user_id,
+            "host-only",
+            &request,
+            allowed_tools,
+            history,
+            None,
+        )
+        .await
+    };
+    (ok, output, images)
 }
 
 #[cfg(test)]

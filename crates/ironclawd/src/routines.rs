@@ -18,11 +18,13 @@ const LATE_DELIVERY_GRACE_MS: i64 = 60_000;
 const RETRY_INTERVAL_MS: i64 = 5 * 60_000;
 const RETRY_WINDOW_MS: i64 = 12 * 60 * 60_000;
 const CRON_LOOKAHEAD_YEARS: i64 = 5;
-const ROUTINE_TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// A brief looks things up for this long, then has the rest to be written.
+const ROUTINE_TOOL_TIME: std::time::Duration = std::time::Duration::from_secs(240);
+const ROUTINE_TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(360);
 
 pub(crate) const MORNING_BRIEF_PROMPT: &str = "Prepare my morning brief for today. Use the available calendar tools to list today's events, detect conflicts, tight transitions, and meetings needing preparation; use the available mail tools to identify important unread email that needs a reply, prioritizing VIPs; use followup_list to include overdue and today-due open loops. Then produce a concise mobile-first brief with: (1) today's calendar and prep needed, (2) important mail needing me, (3) follow-ups due, and (4) a suggested Top 3 for today. Give times in my timezone with weekdays. If mail or calendar is unavailable, say so plainly and do not invent contents.";
 
-pub(crate) const EVENING_WRAP_PROMPT: &str = "Prepare my evening wrap. Review today's calendar outcomes and important mail activity where tools are available, and use followup_list for open loops. Produce a concise mobile-first wrap with: what got done, what is still open, commitments or follow-ups that must carry forward, tomorrow's first meeting and any preparation needed, and the single best first move tomorrow morning. Add a follow-up with followup_add only when a commitment is clear and not already tracked. Give times in my timezone with weekdays. If information is unavailable, say so and do not invent it.";
+pub(crate) const EVENING_WRAP_PROMPT: &str = "Prepare my evening wrap. Review today's calendar outcomes and important mail activity where tools are available, and use followup_list for open loops. For what got done and what is waiting on me, also look at today's work on my other connected servers: if a coding or project server such as T3 Code is connected, get its list of recently active threads across all projects in one or two calls, without opening each one. Produce a concise mobile-first wrap with: what got done, what is still open, commitments or follow-ups that must carry forward, tomorrow's first meeting and any preparation needed, and the single best first move tomorrow morning. Add a follow-up with followup_add only when a commitment is clear and not already tracked. Give times in my timezone with weekdays. If information is unavailable, say so and do not invent it.";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -876,13 +878,12 @@ async fn execute_claimed_routine(state: &AppState, claim: &ClaimedRoutine) -> Re
     );
     let result = match tokio::time::timeout(
         ROUTINE_TURN_TIMEOUT,
-        crate::host_planner::run_host_turn(
+        crate::host_planner::run_unattended_turn(
             state,
             &owner,
             &allowed_tools,
             &routine_prompt,
-            None,
-            None,
+            ROUTINE_TOOL_TIME,
         ),
     )
     .await
@@ -1547,5 +1548,104 @@ mod main_tests {
             body.contains("late catch-up"),
             "late routine request did not carry catch-up guidance: {body}"
         );
+    }
+
+    /// Assistant whose model keeps asking for `command` for as long as it is
+    /// offered tools. Returns how often it asked and the last request it saw.
+    async fn state_with_busy_model(
+        command: &'static str,
+        max_steps: usize,
+    ) -> (
+        tempfile::TempDir,
+        AppState,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        use axum::{routing::post, Json, Router};
+
+        std::env::set_var("OPENAI_API_KEY", "test-only-api-key");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let answer = move |Json(payload): Json<serde_json::Value>| async move {
+            let message = if payload["tools"].as_array().is_some_and(|t| !t.is_empty()) {
+                serde_json::json!({"role": "assistant", "content": null, "tool_calls": [{
+                    "id": "call-1", "type": "function",
+                    "function": {
+                        "name": "bash",
+                        "arguments": serde_json::json!({"command": command}).to_string(),
+                    },
+                }]})
+            } else {
+                serde_json::json!({"role": "assistant", "content": "What I have so far"})
+            };
+            seen.lock().unwrap().push(payload);
+            Json(serde_json::json!({
+                "id": "chatcmpl-test", "object": "chat.completion", "created": 1,
+                "model": "test-model", "system_fingerprint": null,
+                "choices": [{
+                    "index": 0, "message": message, "logprobs": null, "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 1, "total_tokens": 2}
+            }))
+        };
+        let router = Router::new().route("/v1/chat/completions", post(answer));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (directory, state, _) = state_with_model(Default::default()).await;
+        let mut config = (*state.host_config).clone();
+        config.llm.base_url = format!("http://{address}/v1");
+        config.computer.max_turn_steps = max_steps;
+        let state = AppState::new(config).unwrap();
+        (directory, state, requests)
+    }
+
+    fn assert_asked_to_finish(requests: &[serde_json::Value]) {
+        let last = requests.last().unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(last.to_string().contains("Give the final answer now"));
+    }
+
+    #[tokio::test]
+    async fn a_brief_that_runs_out_of_time_sends_what_it_has() {
+        let (_directory, state, requests) = state_with_busy_model("sleep 30", 80).await;
+        let tools = crate::host_runtime::allowed_tools_for_agent(&state, "owner");
+        assert!(tools.iter().any(|tool| tool == "bash"));
+        let started = std::time::Instant::now();
+        let output = crate::host_planner::run_unattended_turn(
+            &state,
+            "owner",
+            &tools,
+            "Evening wrap",
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(output, "What I have so far");
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "the hung command is not retried");
+        assert!(requests[1]
+            .to_string()
+            .contains("stopped before it finished"));
+        assert_asked_to_finish(&requests);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_runs_out_of_steps_still_answers() {
+        let (_directory, state, requests) = state_with_busy_model("true", 3).await;
+        let tools = crate::host_runtime::allowed_tools_for_agent(&state, "owner");
+        let output =
+            crate::host_planner::run_host_turn(&state, "owner", &tools, "New APK", None, None)
+                .await
+                .unwrap();
+        assert_eq!(output, "What I have so far");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_asked_to_finish(&requests);
     }
 }

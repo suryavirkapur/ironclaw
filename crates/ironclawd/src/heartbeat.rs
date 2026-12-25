@@ -20,6 +20,7 @@ use tokio::sync::watch;
 
 pub(crate) const CHECKLIST_FILE: &str = "HEARTBEAT.md";
 const TICK: Duration = Duration::from_secs(60);
+const TOOL_TIME: Duration = Duration::from_secs(120);
 const TURN_TIMEOUT: Duration = Duration::from_secs(180);
 const RECENT_KEPT: usize = 6;
 /// Don't stack a check-in on top of a routine that just ran.
@@ -166,7 +167,7 @@ async fn run_heartbeat_tick(state: &AppState) -> Result<(), String> {
         .into_iter()
         .filter(|tool| !EXCLUDED_TOOLS.contains(&tool.as_str()))
         .collect::<Vec<_>>();
-    let turn = crate::host_planner::run_host_turn(state, &owner, &tools, &prompt, None, None);
+    let turn = crate::host_planner::run_unattended_turn(state, &owner, &tools, &prompt, TOOL_TIME);
     let output = match tokio::time::timeout(TURN_TIMEOUT, turn).await {
         Err(_) => return Err("check-in timed out".to_string()),
         Ok(result) => result.map_err(|err| err.to_string())?,

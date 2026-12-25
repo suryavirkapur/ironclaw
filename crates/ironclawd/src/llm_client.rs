@@ -276,7 +276,7 @@ impl LlmClient {
         history: Option<&[ConversationMessage]>,
         observations: Option<&[ToolLoopObservation]>,
     ) -> Result<ToolPlan, LlmClientError> {
-        let build = || {
+        self.plan(tools, observations, || {
             build_native_planning_request(
                 user_text,
                 tools,
@@ -284,7 +284,42 @@ impl LlmClient {
                 history,
                 observations.unwrap_or_default(),
             )
+        })
+        .await
+    }
+
+    /// Ask for the final answer of a turn that may use no more tools. `why`
+    /// comes last, because after a run of tool results a model that is only
+    /// left without tools tends to return nothing at all.
+    pub async fn answer_without_tools(
+        &self,
+        user_text: &str,
+        memory_block: Option<&str>,
+        history: Option<&[ConversationMessage]>,
+        observations: &[ToolLoopObservation],
+        why: &str,
+    ) -> Result<String, LlmClientError> {
+        let build = || {
+            let mut request =
+                build_native_planning_request(user_text, &[], memory_block, history, observations)?;
+            let last = std::mem::replace(&mut request.prompt, Message::user(why));
+            request.history.push(last);
+            Ok(request)
         };
+        match self.plan(&[], Some(observations), build).await? {
+            ToolPlan::Answer { text } => Ok(text),
+            _ => Err(LlmClientError::new(
+                "model asked for a tool it was not given",
+            )),
+        }
+    }
+
+    async fn plan(
+        &self,
+        tools: &[tools::ToolSpec],
+        observations: Option<&[ToolLoopObservation]>,
+        build: impl Fn() -> Result<NativeCompletionRequest, LlmClientError>,
+    ) -> Result<ToolPlan, LlmClientError> {
         // Cheap providers occasionally return a completion with no text and no
         // tool call; one retry almost always gets a real answer.
         let completion = match self.request(build()?).await {
