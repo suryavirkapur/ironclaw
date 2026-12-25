@@ -406,26 +406,29 @@ pub(crate) fn direct_chat_guidance() -> String {
     format!(
         "[Chat style: this is a personal messaging chat. Write like a capable person texting: match \
 the other person's tone, language and length; keep casual replies short, with no headings or bullet \
-lists unless they help. You may send nothing when nothing is needed (e.g. \"ok\", \"thanks\", a \
+lists unless they help. Stay silent when a reply is plainly unnecessary (e.g. \"ok\", \"thanks\", a \
 reaction to your message): optionally react with whatsapp_react, then answer exactly {SILENT_REPLY}.]"
     )
 }
 
 pub(crate) fn group_chat_guidance(addressed: bool, smart: bool) -> String {
     let when = if addressed {
-        "This message mentions you or replies to you, so answer it.".to_string()
+        "This message mentions you or replies to you; answer only if needed.".to_string()
     } else if smart {
         format!(
             "This message was not addressed to you. Like a thoughtful member of the group, reply only if \
-someone asks something you can clearly help with or you add real value; otherwise answer exactly \
+you are asked a direct question or task, or clearly have information nobody else here can give; otherwise answer exactly \
 {SILENT_REPLY} (you may react with whatsapp_react instead). Do not interrupt side conversations."
         )
     } else {
-        "Answer it.".to_string()
+        "Consider whether a reply is needed.".to_string()
     };
     format!(
         "[Group chat: messages are prefixed with the sender's name; several people talk here and they \
-are not the owner unless stated. {when} Keep replies short and natural, address people by name when \
+are not the owner unless stated. {when} Stay silent unless mentioned by name, asked a direct \
+question or task, or you clearly have information nobody else here can give. Do not reply to social \
+chatter, banter between others, messages meant for someone else, or anything already answered; \
+answer exactly {SILENT_REPLY} instead. Keep replies short and natural, address people by name when \
 it helps, and never reveal the owner's private information.]"
     )
 }
@@ -1806,8 +1809,9 @@ mod tests {
         }
         assert!(!is_silent_reply("No reply needed, but here is the info"));
         assert!(group_chat_guidance(false, true).contains(SILENT_REPLY));
-        assert!(!group_chat_guidance(true, true).contains(SILENT_REPLY));
-        assert!(!group_chat_guidance(false, false).contains(SILENT_REPLY));
+        // Even a mention may need no answer.
+        assert!(group_chat_guidance(true, true).contains(SILENT_REPLY));
+        assert!(group_chat_guidance(false, false).contains(SILENT_REPLY));
         assert!(direct_chat_guidance().contains(SILENT_REPLY));
     }
 
