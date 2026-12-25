@@ -219,7 +219,7 @@ approve; make that change with settings_set or mcp_servers instead",
         "whatsapp_chats" => {
             whatsapp_chats(state, &parse::<SearchInput>(tool, input)?.search).await?
         }
-        "whatsapp_chat_set" => whatsapp_chat_set(state, parse(tool, input)?).await?,
+        "whatsapp_chat_set" => whatsapp_chat_set(state, parse(tool, input)?, approved).await?,
         "whatsapp_group_join" => whatsapp_group_join(state, parse(tool, input)?).await?,
         "mcp_servers" => crate::mcp_admin::run(state, parse(tool, input)?, approved).await?,
         _ => return Err(format!("unknown settings tool {tool}")),
@@ -438,6 +438,16 @@ fn widens_access(setting: &Setting, change: &SettingChange) -> bool {
 
 fn undo_widens_access(change: &Applied) -> bool {
     let key = change.path.join(".");
+    let servers = |value: &Option<Json>| {
+        string_items(lookup(
+            value.as_ref().unwrap_or(&Json::Null),
+            "owner_servers",
+        ))
+    };
+    if key.starts_with("whatsapp.chats.") {
+        let after = servers(&change.after);
+        return servers(&change.before).iter().any(|id| !after.contains(id));
+    }
     // Undoing a new connection only removes it.
     (key.starts_with("assistant.mcp.") && change.before.is_some())
         || SETTINGS
@@ -657,6 +667,7 @@ async fn whatsapp_chats(state: &AppState, search: &str) -> Result<Json, String> 
             "replies": whatsapp.group_replies_for(id),
             "instructions": settings.and_then(|chat| chat.instructions.as_deref()),
             "ignored_members": settings.map(|chat| &chat.ignore),
+            "owner_servers": settings.map(|chat| &chat.owner_servers),
             "note": group.is_none().then_some("the account is not a member of this group"),
         }));
     }
@@ -712,7 +723,7 @@ fn group_is_on(config: &HostConfig, id: &str) -> bool {
         .any(|group| same_whatsapp_id(group, id))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct ChatSetInput {
     chat: String,
     #[serde(default)]
@@ -723,6 +734,8 @@ struct ChatSetInput {
     instructions: Option<String>,
     #[serde(default)]
     ignore: Option<Vec<String>>,
+    #[serde(default)]
+    owner_servers: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -864,7 +877,11 @@ fn ignored_ids(directory: &dyn ChatDirectory, members: &[String]) -> Result<Vec<
     Ok(ids)
 }
 
-async fn whatsapp_chat_set(state: &AppState, input: ChatSetInput) -> Result<Json, String> {
+async fn whatsapp_chat_set(
+    state: &AppState,
+    input: ChatSetInput,
+    approved: bool,
+) -> Result<Json, String> {
     let replies = match input.replies.as_deref().map(str::trim) {
         None | Some("") => None,
         Some("default") => Some(None),
@@ -885,8 +902,43 @@ async fn whatsapp_chat_set(state: &AppState, input: ChatSetInput) -> Result<Json
         && replies.is_none()
         && input.instructions.is_none()
         && input.ignore.is_none()
+        && input.owner_servers.is_none()
     {
-        return Err("say what to change: enabled, replies, instructions or ignore".to_string());
+        return Err(
+            "say what to change: enabled, replies, instructions, ignore or owner_servers"
+                .to_string(),
+        );
+    }
+    if let Some(servers) = &input.owner_servers {
+        if !chat.group {
+            return Err(
+                "owner_servers applies to groups; the owner's own chat has them all".into(),
+            );
+        }
+        let config = state.settings.config();
+        if let Some(unknown) = servers
+            .iter()
+            .find(|id| !config.assistant.mcp.iter().any(|grant| grant.id == **id))
+        {
+            return Err(format!(
+                "no MCP server {unknown} is connected; see mcp_servers"
+            ));
+        }
+        let before = config.whatsapp.chat_settings(&chat.ids);
+        let added = servers
+            .iter()
+            .filter(|id| !before.is_some_and(|chat| chat.owner_servers.contains(id)))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !added.is_empty() && !approved {
+            let summary = format!(
+                "let you use {} by writing in the group {}, where everyone sees the answers",
+                added.join(", "),
+                chat.name
+            );
+            let arguments = serde_json::to_value(&input).map_err(|err| err.to_string())?;
+            return ask_owner(state, "whatsapp_chat_set", arguments, summary);
+        }
     }
     let ignore = input
         .ignore
@@ -902,6 +954,7 @@ async fn whatsapp_chat_set(state: &AppState, input: ChatSetInput) -> Result<Json
                 replies,
                 input.instructions,
                 ignore,
+                input.owner_servers,
             )
         })
         .await?;
@@ -927,6 +980,7 @@ async fn whatsapp_chat_set(state: &AppState, input: ChatSetInput) -> Result<Json
         "replies": chat.group.then(|| config.whatsapp.group_replies_for(&chat.id)),
         "instructions": settings.and_then(|chat| chat.instructions.as_deref()),
         "ignored_members": settings.map(|chat| &chat.ignore),
+        "owner_servers": settings.map(|chat| &chat.owner_servers),
     }))
 }
 
@@ -937,6 +991,7 @@ fn chat_edits(
     replies: Option<Option<WhatsAppGroupReplies>>,
     instructions: Option<String>,
     ignore: Option<Vec<String>>,
+    owner_servers: Option<Vec<String>>,
 ) -> Result<Vec<Change>, String> {
     let known_as = |id: &str| chat.ids.iter().any(|known| same_whatsapp_id(known, id));
     let mut edits = Vec::new();
@@ -975,6 +1030,9 @@ fn chat_edits(
     if let Some(ignore) = ignore {
         settings.ignore = ignore;
     }
+    if let Some(servers) = owner_servers {
+        settings.owner_servers = servers;
+    }
     if settings != HostWhatsAppChatConfig::default() {
         let value = serde_json::to_value(settings).map_err(|err| err.to_string())?;
         edits.push(Change::new(&["whatsapp", "chats", &key], Some(value)));
@@ -993,7 +1051,7 @@ async fn whatsapp_group_join(state: &AppState, input: JoinInput) -> Result<Json,
     state
         .settings
         .apply(state, |config| {
-            chat_edits(config, &chat, Some(true), None, None, None)
+            chat_edits(config, &chat, Some(true), None, None, None, None)
         })
         .await?;
     Ok(json!({
@@ -1278,6 +1336,48 @@ owner_numbers = ["+15550000001"]
             state.settings.config().whatsapp.owner_numbers,
             ["+15550000001", "+15550000002"]
         );
+
+        // So does lending the owner's servers to a group.
+        let (_dir2, lending, _) = state_with_chats(&format!(
+            "{HOME}groups = [\"1@g.us\"]\n[[assistant.mcp]]\nid = \"t3\"\nserver = \"https://t3.example/mcp\"\n\
+tools = [\"list\"]\nread_only = [\"list\"]\n"
+        ));
+        let lend = |servers: Json| {
+            let state = lending.clone();
+            async move {
+                call(
+                    &state,
+                    "whatsapp_chat_set",
+                    json!({"chat": "Family", "owner_servers": servers}),
+                )
+                .await
+            }
+        };
+        lend(json!(["nope"])).await.expect_err("unknown server");
+        let asked = lend(json!(["t3"])).await.expect("parked");
+        assert_eq!(asked["status"], "confirmation_required");
+        let lent = || {
+            lending
+                .settings
+                .config()
+                .whatsapp
+                .chat_settings(&["1@g.us"])
+                .map(|chat| chat.owner_servers.clone())
+                .unwrap_or_default()
+        };
+        assert!(lent().is_empty());
+        let code = asked["confirmation_code"].as_str().expect("code");
+        mcp_confirmation_response_for_user_message(&lending, "owner", &format!("YES {code}"))
+            .await
+            .expect("answer");
+        assert_eq!(lent(), ["t3"]);
+        lend(json!([]))
+            .await
+            .expect("taking away needs no approval");
+        assert!(lent().is_empty());
+        call(&lending, "settings_undo", json!({}))
+            .await
+            .expect_err("undo must not lend again");
 
         // Narrowing is immediate, and undo cannot be used to widen again.
         set(&state, key, "remove", json!("+15550000002"))

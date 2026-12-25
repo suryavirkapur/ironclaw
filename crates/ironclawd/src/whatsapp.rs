@@ -58,6 +58,8 @@ pub struct WhatsAppGroupTurn {
     pub sender_name: String,
     /// The message mentions the linked account or replies to one of its messages.
     pub addressed: bool,
+    /// The owner wrote it from one of their own numbers.
+    pub from_owner: bool,
 }
 
 /// An inbound emoji reaction to an earlier message in the conversation.
@@ -462,11 +464,31 @@ fn spawn_contact_upkeep(client: Arc<Client>, contacts: Arc<ContactBook>) {
     });
 }
 
+/// Whether the owner sent this, going by the ids WhatsApp's server attached,
+/// never by the display name.
+async fn is_from_owner(client: &Client, config: &HostWhatsAppConfig, info: &MessageInfo) -> bool {
+    let source = &info.source;
+    if [Some(&source.sender), source.sender_alt.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|jid| is_owner_number(config, jid.user_base()))
+    {
+        return true;
+    }
+    // Groups often name senders by LID only; WhatsApp's mapping has the number.
+    source.sender_alt.is_none()
+        && matches!(
+            client.get_lid_pn_entry(&source.sender.to_non_ad()).await,
+            Ok(Some(entry)) if is_owner_number(config, &entry.phone_number.to_string())
+        )
+}
+
 fn group_turn(
     msg: &wa::Message,
     info: &MessageInfo,
     own_pn: Option<&Jid>,
     own_lid: Option<&Jid>,
+    from_owner: bool,
 ) -> Option<WhatsAppGroupTurn> {
     if !(info.source.is_group || info.source.chat.is_group()) {
         return None;
@@ -482,6 +504,7 @@ fn group_turn(
     Some(WhatsAppGroupTurn {
         sender_name,
         addressed,
+        from_owner,
     })
 }
 
@@ -504,6 +527,7 @@ async fn handle_incoming_message(
         else {
             return;
         };
+        let from_owner = is_from_owner(client, filter_config, info).await;
         let reaction = WhatsAppReactionInfo {
             target_message_id,
             emoji,
@@ -519,7 +543,7 @@ async fn handle_incoming_message(
             quote_text: None,
             peer_ids: direct_peer_ids(info),
             reaction: Some(reaction),
-            group: group_turn(msg, info, own_pn.as_ref(), own_lid.as_ref()),
+            group: group_turn(msg, info, own_pn.as_ref(), own_lid.as_ref(), from_owner),
         };
         if tx.send(incoming).await.is_err() {
             tracing::warn!("whatsapp message channel closed");
@@ -547,7 +571,8 @@ async fn handle_incoming_message(
     if let Err(err) = mark_whatsapp_read(client, info).await {
         tracing::debug!("whatsapp read receipt failed: {err}");
     }
-    let group = group_turn(msg, info, own_pn.as_ref(), own_lid.as_ref());
+    let from_owner = is_from_owner(client, filter_config, info).await;
+    let group = group_turn(msg, info, own_pn.as_ref(), own_lid.as_ref(), from_owner);
     // Media download and transcription can take seconds. Start composing at
     // the ingress edge; the shared channel loop refreshes the same state while
     // the agent turn runs, and WhatsApp expires it automatically if ingress fails.
@@ -2327,7 +2352,8 @@ mod tests {
             ),
             Some("120363000000000000@g.us".to_string())
         );
-        let turn = group_turn(&text_message("lunch?"), &msg, Some(&own_pn()), None).expect("group");
+        let turn =
+            group_turn(&text_message("lunch?"), &msg, Some(&own_pn()), None, false).expect("group");
         assert_eq!(turn.sender_name, "Alice");
         assert!(!turn.addressed);
 
@@ -2351,7 +2377,7 @@ mod tests {
             false,
             false,
         );
-        assert!(group_turn(&text_message("hi"), &dm, Some(&own_pn()), None).is_none());
+        assert!(group_turn(&text_message("hi"), &dm, Some(&own_pn()), None, false).is_none());
     }
 
     #[test]

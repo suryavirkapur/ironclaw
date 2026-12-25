@@ -307,6 +307,7 @@ async fn prepare_message(runtime: &WhatsAppCloudRuntime, message: WhatsAppParsed
             quoted_text: None,
         }),
         group_addressed: None,
+        from_group_owner: false,
     };
     if runtime.inner.tx.send(incoming).await.is_err() {
         tracing::warn!("whatsapp cloud channel queue closed; message dropped");

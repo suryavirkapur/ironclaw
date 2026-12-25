@@ -47,6 +47,8 @@ configuration notes
 - [whatsapp.chats."<jid or number>"] holds per-chat settings: name, replies ("mention", "smart"
   or "all", overrides group_replies), instructions (how to behave there) and ignore (group members
   whose messages are never read, stored or answered, for example another bot in the group).
+  owner_servers lists the mcp servers the owner can use by writing in that group. they work for
+  messages sent from owner_numbers only; other members can neither use them nor approve an action.
 - max_media_bytes applies to whatsapp media download/upload. inbound files sent into a
   firecracker guest are additionally bounded by the guest's 8 mib uploaded-file ceiling.
 
@@ -56,6 +58,7 @@ validated before they are written to the config file (comments survive), and "un
 the last one. examples:
 - "add yourself to the family group and reply to everything there"
 - "ignore the other bot in the work group, its number is +1 555 000 0042"
+- "let me use t3code in the work group"
 - "in work team only answer when tagged, and keep it formal"
 - "let sam message you" / "stop replying to sam"
 - "join this group: https://chat.whatsapp.com/..."

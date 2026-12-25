@@ -271,6 +271,17 @@ impl AppState {
         true
     }
 
+    /// State for a message the owner wrote in a group: adds the MCP servers
+    /// they allowed there. `None` leaves the group's normal tools.
+    pub(crate) fn for_owner_in_group(&self, agent_id: &str, group: &str) -> Option<Self> {
+        let chat = self.host_config.whatsapp.chat_settings(&[group])?;
+        let gateway = self.mcp_gateway.lent_to(agent_id, &chat.owner_servers)?;
+        Some(Self {
+            mcp_gateway: Arc::new(gateway),
+            ..self.clone()
+        })
+    }
+
     pub(crate) fn idle_timeout_duration(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.host_config.idle_timeout_minutes.saturating_mul(60))
     }

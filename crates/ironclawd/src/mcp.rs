@@ -245,6 +245,25 @@ impl McpGateway {
         self.sessions.lock().await.clear();
     }
 
+    /// The same gateway for one message the owner wrote in a group: the
+    /// group's agent may use the named servers. `None` if there are none.
+    pub fn lent_to(&self, agent_id: &str, servers: &[String]) -> Option<Self> {
+        if agent_id == self.personal_agent_id {
+            return None;
+        }
+        let lent = self
+            .personal()
+            .iter()
+            .filter(|grant| servers.contains(&grant.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        (!lent.is_empty()).then(|| Self {
+            personal: Arc::new(RwLock::new(Arc::new(lent))),
+            personal_agent_id: agent_id.to_string(),
+            ..self.clone()
+        })
+    }
+
     pub fn credentials(&self) -> &CredentialBroker {
         &self.credential_broker
     }
@@ -832,6 +851,30 @@ mod tests {
             .resolve_access("assistant", "calendar")
             .expect_err("other server rejected")
             .contains("not exposed"));
+    }
+
+    #[test]
+    fn lent_servers_reach_only_the_named_agent_and_only_the_named_servers() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let gateway = gateway_with_personal(
+            "http://127.0.0.1:1/mcp",
+            &directory.path().join("oauth.json"),
+        );
+        let group = "whatsapp-group-1";
+        let lent = gateway
+            .lent_to(group, &["gmail".to_string()])
+            .expect("lent");
+        assert!(lent.has_personal_grants(group));
+        assert!(lent.resolve_access(group, "gmail").is_ok());
+        assert!(lent.resolve_access("whatsapp-group-2", "gmail").is_err());
+        assert!(!gateway.has_personal_grants(group));
+        assert!(gateway.resolve_access(group, "gmail").is_err());
+        assert!(gateway.lent_to(group, &["other".to_string()]).is_none());
+        assert!(gateway.lent_to(group, &[]).is_none());
+        // The owner's own chats keep every server.
+        assert!(gateway
+            .lent_to("assistant", &["gmail".to_string()])
+            .is_none());
     }
 
     #[test]

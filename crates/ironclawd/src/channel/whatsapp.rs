@@ -301,8 +301,16 @@ impl Channel for WhatsAppChannel {
             ),
             None => crate::channel::direct_chat_guidance(),
         };
-        let instructions = config
-            .chat_settings(&self.conversation_ids(&incoming.conversation_id))
+        let chat = config.chat_settings(&self.conversation_ids(&incoming.conversation_id));
+        let guidance = if incoming.group_addressed.is_some() {
+            let servers = chat.map_or(&[][..], |chat| &chat.owner_servers);
+            let servers =
+                crate::channel::group_servers_guidance(incoming.from_group_owner, servers);
+            format!("{guidance}\n{servers}").trim_end().to_string()
+        } else {
+            guidance
+        };
+        let instructions = chat
             .and_then(|chat| chat.instructions.as_deref())
             .map(str::trim)
             .filter(|instructions| !instructions.is_empty());
@@ -475,6 +483,10 @@ fn incoming_channel_message(incoming: IncomingWhatsAppMessage) -> IncomingMessag
         conversation_id: incoming.sender_jid.clone(),
         quoted_text: incoming.quote_text.clone(),
     });
+    let from_group_owner = incoming
+        .group
+        .as_ref()
+        .is_some_and(|group| group.from_owner);
     let (text, group_addressed) = match incoming.group.as_ref() {
         Some(group) => (
             format!("{}: {}", group.sender_name, incoming.text),
@@ -491,6 +503,7 @@ fn incoming_channel_message(incoming: IncomingWhatsAppMessage) -> IncomingMessag
         reply_context: inbound_reply_context,
         reply,
         group_addressed,
+        from_group_owner,
     }
 }
 

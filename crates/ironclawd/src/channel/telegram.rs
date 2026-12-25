@@ -432,6 +432,7 @@ async fn telegram_ingress_loop(
                 reply_context: None,
                 reply: None,
                 group_addressed: None,
+                from_group_owner: false,
             })
             .await
             .is_err()

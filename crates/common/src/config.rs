@@ -484,6 +484,10 @@ pub struct HostWhatsAppChatConfig {
     /// never answered and never part of the chat's history.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignore: Vec<String>,
+    /// MCP servers the owner may use by writing in this group. They serve the
+    /// owner's own messages only, never those of other members.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_servers: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

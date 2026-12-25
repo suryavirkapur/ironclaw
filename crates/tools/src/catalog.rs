@@ -413,7 +413,8 @@ pub fn tool_spec(name: &str) -> ToolSpec {
                     "enabled": {"type": "boolean", "description": "true: take part in this group / answer this person. false: stop."},
                     "replies": {"type": "string", "enum": ["mention", "smart", "all", "default"], "description": "Groups only. mention: only when mentioned or replied to. smart: also when clearly useful. all: every message. default: follow whatsapp.group_replies."},
                     "instructions": {"type": "string", "description": "How to behave in this chat (tone, language, topics, limits). Replaces the old text; empty clears it."},
-                    "ignore": {"type": "array", "items": {"type": "string"}, "description": "Groups only. Members whose messages you never read, store or answer, e.g. another bot: phone number, id or contact name. Replaces the old list; [] clears it."}
+                    "ignore": {"type": "array", "items": {"type": "string"}, "description": "Groups only. Members whose messages you never read, store or answer, e.g. another bot: phone number, id or contact name. Replaces the old list; [] clears it."},
+                    "owner_servers": {"type": "array", "items": {"type": "string"}, "description": "Groups only. Your MCP servers (ids, e.g. t3code) the owner can use by writing in this group. Works for the owner's own messages only. Replaces the old list; [] clears it. Adding one waits for the owner's YES."}
                 }),
                 &["chat"],
             ),
