@@ -656,6 +656,7 @@ async fn whatsapp_chats(state: &AppState, search: &str) -> Result<Json, String> 
             "id": id,
             "replies": whatsapp.group_replies_for(id),
             "instructions": settings.and_then(|chat| chat.instructions.as_deref()),
+            "ignored_members": settings.map(|chat| &chat.ignore),
             "note": group.is_none().then_some("the account is not a member of this group"),
         }));
     }
@@ -720,6 +721,8 @@ struct ChatSetInput {
     replies: Option<String>,
     #[serde(default)]
     instructions: Option<String>,
+    #[serde(default)]
+    ignore: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -830,6 +833,37 @@ for their number."
     ))
 }
 
+/// The ids of the members to ignore. Numbers and ids are taken as written
+/// (other bots are rarely saved contacts); names must match one contact.
+fn ignored_ids(directory: &dyn ChatDirectory, members: &[String]) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    for member in members {
+        let member = member.trim();
+        if member.ends_with("@lid") || phone(member).is_ok() {
+            ids.push(member.to_string());
+            continue;
+        }
+        let found = directory.contacts(member);
+        let exact = found
+            .iter()
+            .filter(|contact| contact.display_name().eq_ignore_ascii_case(member))
+            .collect::<Vec<_>>();
+        let contact = match (&exact[..], &found[..]) {
+            ([only], _) => *only,
+            ([], [only]) => only,
+            _ => {
+                return Err(format!(
+                    "cannot tell who {member:?} is; ask the owner for their phone number"
+                ))
+            }
+        };
+        ids.extend(Chat::person(contact).ids);
+    }
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
 async fn whatsapp_chat_set(state: &AppState, input: ChatSetInput) -> Result<Json, String> {
     let replies = match input.replies.as_deref().map(str::trim) {
         None | Some("") => None,
@@ -844,13 +878,31 @@ async fn whatsapp_chat_set(state: &AppState, input: ChatSetInput) -> Result<Json
     if replies.is_some() && !chat.group {
         return Err("replies applies to groups; a person always gets an answer".to_string());
     }
-    if input.enabled.is_none() && replies.is_none() && input.instructions.is_none() {
-        return Err("say what to change: enabled, replies or instructions".to_string());
+    if input.ignore.is_some() && !chat.group {
+        return Err("ignore applies to groups; turn a person off with enabled false".to_string());
     }
+    if input.enabled.is_none()
+        && replies.is_none()
+        && input.instructions.is_none()
+        && input.ignore.is_none()
+    {
+        return Err("say what to change: enabled, replies, instructions or ignore".to_string());
+    }
+    let ignore = input
+        .ignore
+        .map(|members| ignored_ids(directory(state)?, &members))
+        .transpose()?;
     let applied = state
         .settings
         .apply(state, |config| {
-            chat_edits(config, &chat, input.enabled, replies, input.instructions)
+            chat_edits(
+                config,
+                &chat,
+                input.enabled,
+                replies,
+                input.instructions,
+                ignore,
+            )
         })
         .await?;
 
@@ -874,6 +926,7 @@ async fn whatsapp_chat_set(state: &AppState, input: ChatSetInput) -> Result<Json
         "on": on,
         "replies": chat.group.then(|| config.whatsapp.group_replies_for(&chat.id)),
         "instructions": settings.and_then(|chat| chat.instructions.as_deref()),
+        "ignored_members": settings.map(|chat| &chat.ignore),
     }))
 }
 
@@ -883,6 +936,7 @@ fn chat_edits(
     enabled: Option<bool>,
     replies: Option<Option<WhatsAppGroupReplies>>,
     instructions: Option<String>,
+    ignore: Option<Vec<String>>,
 ) -> Result<Vec<Change>, String> {
     let known_as = |id: &str| chat.ids.iter().any(|known| same_whatsapp_id(known, id));
     let mut edits = Vec::new();
@@ -918,6 +972,9 @@ fn chat_edits(
         let instructions = text(&json!(instructions))?;
         settings.instructions = (!instructions.is_empty()).then_some(instructions);
     }
+    if let Some(ignore) = ignore {
+        settings.ignore = ignore;
+    }
     if settings != HostWhatsAppChatConfig::default() {
         let value = serde_json::to_value(settings).map_err(|err| err.to_string())?;
         edits.push(Change::new(&["whatsapp", "chats", &key], Some(value)));
@@ -936,7 +993,7 @@ async fn whatsapp_group_join(state: &AppState, input: JoinInput) -> Result<Json,
     state
         .settings
         .apply(state, |config| {
-            chat_edits(config, &chat, Some(true), None, None)
+            chat_edits(config, &chat, Some(true), None, None, None)
         })
         .await?;
     Ok(json!({
@@ -1137,6 +1194,28 @@ owner_numbers = ["+15550000001"]
         .await
         .expect_err("unknown group");
         assert!(err.contains("+15550000099") && err.contains("invite link"));
+
+        let done = call(
+            &state,
+            "whatsapp_chat_set",
+            json!({"chat": "Family", "ignore": ["Sam", "99@lid", "+1 555 000 0042"]}),
+        )
+        .await
+        .expect("ignore by name, id and number");
+        let ignored = done["ignored_members"].to_string();
+        for id in ["15550000007", "99@lid", "+1 555 000 0042"] {
+            assert!(ignored.contains(id), "{ignored}");
+        }
+        assert_eq!(done["instructions"], "Speak Hindi.");
+        for (chat, ignore) in [("Family", "Nobody"), ("Sam", "99@lid")] {
+            call(
+                &state,
+                "whatsapp_chat_set",
+                json!({"chat": chat, "ignore": [ignore]}),
+            )
+            .await
+            .expect_err("unknown member, or not a group");
+        }
 
         for chat in ["Sam", "+1 555 000 0007"] {
             for enabled in [true, false] {

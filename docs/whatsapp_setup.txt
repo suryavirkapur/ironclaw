@@ -45,7 +45,8 @@ configuration notes
 - owner_numbers are the owner's own phones. their direct chats get the owner's full access.
   home_chat picks which of them receives briefs, reminders and check-ins (default: the first).
 - [whatsapp.chats."<jid or number>"] holds per-chat settings: name, replies ("mention", "smart"
-  or "all", overrides group_replies) and instructions (how to behave there).
+  or "all", overrides group_replies), instructions (how to behave there) and ignore (group members
+  whose messages are never read, stored or answered, for example another bot in the group).
 - max_media_bytes applies to whatsapp media download/upload. inbound files sent into a
   firecracker guest are additionally bounded by the guest's 8 mib uploaded-file ceiling.
 
@@ -54,6 +55,7 @@ in a direct chat with the bot the owner can just ask; changes apply from the nex
 validated before they are written to the config file (comments survive), and "undo that" reverts
 the last one. examples:
 - "add yourself to the family group and reply to everything there"
+- "ignore the other bot in the work group, its number is +1 555 000 0042"
 - "in work team only answer when tagged, and keep it formal"
 - "let sam message you" / "stop replying to sam"
 - "join this group: https://chat.whatsapp.com/..."

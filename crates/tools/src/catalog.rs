@@ -412,7 +412,8 @@ pub fn tool_spec(name: &str) -> ToolSpec {
                     "chat": {"type": "string", "description": "Group name, contact name, phone number with country code, or id from whatsapp_chats"},
                     "enabled": {"type": "boolean", "description": "true: take part in this group / answer this person. false: stop."},
                     "replies": {"type": "string", "enum": ["mention", "smart", "all", "default"], "description": "Groups only. mention: only when mentioned or replied to. smart: also when clearly useful. all: every message. default: follow whatsapp.group_replies."},
-                    "instructions": {"type": "string", "description": "How to behave in this chat (tone, language, topics, limits). Replaces the old text; empty clears it."}
+                    "instructions": {"type": "string", "description": "How to behave in this chat (tone, language, topics, limits). Replaces the old text; empty clears it."},
+                    "ignore": {"type": "array", "items": {"type": "string"}, "description": "Groups only. Members whose messages you never read, store or answer, e.g. another bot: phone number, id or contact name. Replaces the old list; [] clears it."}
                 }),
                 &["chat"],
             ),

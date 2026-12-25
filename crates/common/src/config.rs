@@ -480,6 +480,10 @@ pub struct HostWhatsAppChatConfig {
     /// How the owner wants the assistant to behave in this chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Group members whose messages are dropped unread, such as other bots:
+    /// never answered and never part of the chat's history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

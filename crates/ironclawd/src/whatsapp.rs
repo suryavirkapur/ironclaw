@@ -1113,6 +1113,10 @@ pub fn admit_message(
             );
             return None;
         }
+        if is_ignored_member(config, info) {
+            tracing::debug!("whatsapp group message ignored: its sender is on the ignore list");
+            return None;
+        }
         if config.group_replies_for(&chat.to_non_ad().to_string())
             == common::config::WhatsAppGroupReplies::Mention
         {
@@ -1144,6 +1148,23 @@ pub fn admit_message(
         source.sender
     );
     None
+}
+
+/// Members the owner told the assistant to ignore in this group. WhatsApp may
+/// name the sender by phone number or by LID, so both are compared.
+fn is_ignored_member(config: &HostWhatsAppConfig, info: &MessageInfo) -> bool {
+    let source = &info.source;
+    let Some(chat) = config.chat_settings(&[source.chat.to_non_ad().to_string()]) else {
+        return false;
+    };
+    [Some(&source.sender), source.sender_alt.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|sender| {
+            chat.ignore
+                .iter()
+                .any(|ignored| common::config::same_whatsapp_id(ignored, sender.user_base()))
+        })
 }
 
 pub(crate) fn is_group_allowlisted(config: &HostWhatsAppConfig, chat: &Jid) -> bool {
@@ -2186,6 +2207,40 @@ mod tests {
             admit_message(&config, &image_mention, &msg, Some(&own_pn()), None),
             Some("120363000000000000@g.us".to_string())
         );
+    }
+
+    #[test]
+    fn ignored_group_members_are_dropped_even_when_they_mention_the_bot() {
+        const GROUP: &str = "120363000000000000@g.us";
+        let mut config = HostWhatsAppConfig {
+            groups: vec![GROUP.to_string()],
+            group_replies: Some(common::config::WhatsAppGroupReplies::All),
+            ..Default::default()
+        };
+        config.chats.insert(
+            GROUP.to_string(),
+            common::config::HostWhatsAppChatConfig {
+                ignore: vec!["99@lid".to_string(), "+1 555-123-0001".to_string()],
+                ..Default::default()
+            },
+        );
+        let mention = proto!(wa::Message {
+            extended_text_message: proto!(wa::message::ExtendedTextMessage {
+                text: "@bot hello",
+                context_info: proto!(wa::ContextInfo {
+                    mentioned_jid: vec!["15550000000@s.whatsapp.net".to_string()],
+                }),
+            }),
+        });
+        let admitted = |sender: &str, alt: Option<&str>| {
+            let mut msg = info(GROUP, sender, false, true);
+            msg.source.sender_alt = alt.map(|jid| jid.parse().expect("sender alt"));
+            admit_message(&config, &mention, &msg, Some(&own_pn()), None).is_some()
+        };
+        assert!(!admitted("99:4@lid", None));
+        assert!(!admitted("15551230001@s.whatsapp.net", None));
+        assert!(!admitted("77@lid", Some("15551230001@s.whatsapp.net")));
+        assert!(admitted("77@lid", Some("15551230002@s.whatsapp.net")));
     }
 
     #[test]
