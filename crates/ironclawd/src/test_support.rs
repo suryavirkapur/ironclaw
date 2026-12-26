@@ -33,6 +33,40 @@ pub(crate) fn personal_assistant_test_state_with(
     (directory, state)
 }
 
+/// An MCP server whose tools all answer through `answer(tool name)`.
+pub(crate) async fn mcp_server<F, R>(answer: F) -> String
+where
+    F: Fn(String) -> R + Clone + Send + Sync + 'static,
+    R: std::future::Future<Output = serde_json::Value> + Send + 'static,
+{
+    use axum::response::IntoResponse;
+    let handle = move |axum::Json(body): axum::Json<serde_json::Value>| {
+        let answer = answer.clone();
+        async move {
+            let result = match body["method"].as_str() {
+                Some("initialize") => serde_json::json!({
+                    "protocolVersion": "2025-06-18", "capabilities": {}
+                }),
+                Some("tools/call") => {
+                    answer(body["params"]["name"].as_str().unwrap_or("").to_string()).await
+                }
+                _ => return axum::http::StatusCode::OK.into_response(),
+            };
+            axum::Json(serde_json::json!({
+                "jsonrpc": "2.0", "id": body["id"], "result": result
+            }))
+            .into_response()
+        }
+    };
+    let router = axum::Router::new().route("/mcp", axum::routing::post(handle));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mcp stub");
+    let address = listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    format!("http://{address}/mcp")
+}
+
 pub(crate) fn host_tool_request(
     call_id: u64,
     tool: &str,

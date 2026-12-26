@@ -20,8 +20,11 @@ use whatsapp_rust::Client;
 
 pub(crate) struct WhatsAppChannel {
     client: Arc<Client>,
-    rx: mpsc::Receiver<IncomingWhatsAppMessage>,
-    stopped: watch::Receiver<bool>,
+    /// Incoming messages, and whether the client has stopped for good.
+    rx: tokio::sync::Mutex<(
+        mpsc::Receiver<IncomingWhatsAppMessage>,
+        watch::Receiver<bool>,
+    )>,
     settings: Arc<LiveSettings>,
     /// User keys (phone number and LID) of the linked account, used to tell the
     /// owner's self-chat apart from contacts. Empty until the client reports them.
@@ -106,8 +109,7 @@ impl WhatsAppChannel {
         }));
         Ok(Self {
             client,
-            rx: messages,
-            stopped,
+            rx: tokio::sync::Mutex::new((messages, stopped)),
             settings,
             own_user_keys: std::sync::Mutex::new(Vec::new()),
             peers: std::sync::Mutex::new(HashMap::new()),
@@ -326,8 +328,17 @@ impl Channel for WhatsAppChannel {
         std::time::Duration::from_millis(self.settings.config().whatsapp.burst_window_ms)
     }
 
-    async fn recv(&mut self) -> Option<IncomingMessage> {
-        let incoming = next_message(&mut self.rx, &mut self.stopped).await?;
+    fn progress_note_after(&self) -> Option<std::time::Duration> {
+        let seconds = self.settings.config().whatsapp.progress_note_seconds;
+        (seconds > 0).then(|| std::time::Duration::from_secs(seconds))
+    }
+
+    async fn recv(&self) -> Option<IncomingMessage> {
+        let incoming = {
+            let mut rx = self.rx.lock().await;
+            let (messages, stopped) = &mut *rx;
+            next_message(messages, stopped).await?
+        };
         self.refresh_own_user_keys().await;
         self.remember_peer(&incoming.sender_jid, incoming.peer_ids.clone());
         Some(incoming_channel_message(incoming))
@@ -552,14 +563,19 @@ fn format_inbound_reply_context(quoted: &str) -> Option<String> {
 }
 
 pub(crate) fn whatsapp_error_message(err: &IronclawError) -> String {
+    if err.is_model_unreachable() {
+        return "I can't reach my language model right now, so I couldn't answer. Please try again \
+in a few minutes."
+            .to_string();
+    }
     let raw = err.to_string();
     let detail = raw.strip_prefix("ironclawd error: ").unwrap_or(&raw);
     let first_line = detail.lines().next().unwrap_or(detail).trim();
     let truncated = first_line.chars().take(220).collect::<String>();
     if truncated.is_empty() {
-        "request failed while processing this message".to_string()
+        "Sorry, something went wrong with this message.".to_string()
     } else {
-        format!("request failed: {truncated}")
+        format!("Sorry, that didn't work: {truncated}")
     }
 }
 
@@ -694,16 +710,18 @@ mod tests {
     fn whatsapp_error_is_short_single_line_and_useful() {
         let err = IronclawError::new(format!("{}\nhidden detail", "x".repeat(260)));
         let rendered = whatsapp_error_message(&err);
-        assert!(rendered.starts_with("request failed: "));
+        assert!(rendered.starts_with("Sorry, that didn't work: "));
         assert!(!rendered.contains('\n'));
         assert_eq!(
             rendered.chars().count(),
-            "request failed: ".chars().count() + 220
+            "Sorry, that didn't work: ".chars().count() + 220
         );
         assert_eq!(
             whatsapp_error_message(&IronclawError::new("")),
-            "request failed while processing this message"
+            "Sorry, something went wrong with this message."
         );
+        let unreachable = whatsapp_error_message(&IronclawError::model_unreachable("dns error"));
+        assert!(!unreachable.contains("dns"));
     }
 
     #[test]

@@ -16,8 +16,8 @@ use crate::{assistant, confirmations, followups, mcp_confirm, permissions, routi
 
 #[derive(Deserialize)]
 pub(crate) struct McpCallInput {
-    server: String,
-    tool: String,
+    pub server: String,
+    pub tool: String,
     #[serde(default)]
     arguments: serde_json::Value,
 }
@@ -484,11 +484,30 @@ pub(crate) fn followup_public_json(
     })
 }
 
+/// What came of a user message that approves a parked action.
+pub(crate) enum Approval {
+    /// Nothing ran on a server; just say this.
+    Notice(String),
+    /// The action was sent to its server, which returned this.
+    Ran { ok: bool, report: String },
+}
+
 pub(crate) async fn mcp_confirmation_response_for_user_message(
     state: &AppState,
     user_id: &str,
     text: &str,
 ) -> Result<Option<String>, IronclawError> {
+    let approval = approval_from_user_message(state, user_id, text).await?;
+    Ok(approval.map(|approval| match approval {
+        Approval::Notice(text) | Approval::Ran { report: text, .. } => text,
+    }))
+}
+
+pub(crate) async fn approval_from_user_message(
+    state: &AppState,
+    user_id: &str,
+    text: &str,
+) -> Result<Option<Approval>, IronclawError> {
     let result = mcp_confirm::execute_confirmation_from_ingress(
         state.mcp_gateway.as_ref(),
         state.pending_mcp_actions.as_ref(),
@@ -502,12 +521,18 @@ pub(crate) async fn mcp_confirmation_response_for_user_message(
     Ok(match result {
         mcp_confirm::ConfirmationIngressResult::NoConfirmation
         | mcp_confirm::ConfirmationIngressResult::IgnoredUntrustedSource => None,
-        mcp_confirm::ConfirmationIngressResult::Rejected(message)
-        | mcp_confirm::ConfirmationIngressResult::Executed(message)
-        | mcp_confirm::ConfirmationIngressResult::ExecutionFailed(message) => Some(message),
-        mcp_confirm::ConfirmationIngressResult::Settings(action) => {
-            Some(crate::settings_tools::execute_approved(state, &action).await)
+        mcp_confirm::ConfirmationIngressResult::Rejected(message) => {
+            Some(Approval::Notice(message))
         }
+        mcp_confirm::ConfirmationIngressResult::Executed(report) => {
+            Some(Approval::Ran { ok: true, report })
+        }
+        mcp_confirm::ConfirmationIngressResult::ExecutionFailed(report) => {
+            Some(Approval::Ran { ok: false, report })
+        }
+        mcp_confirm::ConfirmationIngressResult::Settings(action) => Some(Approval::Notice(
+            crate::settings_tools::execute_approved(state, &action).await,
+        )),
     })
 }
 

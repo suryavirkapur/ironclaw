@@ -1142,6 +1142,10 @@ pub fn admit_message(
             tracing::debug!("whatsapp group message ignored: its sender is on the ignore list");
             return None;
         }
+        if tags_only_ignored_members(config, msg, chat) {
+            tracing::debug!("whatsapp group message ignored: it tags an ignored member");
+            return None;
+        }
         if config.group_replies_for(&chat.to_non_ad().to_string())
             == common::config::WhatsAppGroupReplies::Mention
         {
@@ -1189,6 +1193,24 @@ fn is_ignored_member(config: &HostWhatsAppConfig, info: &MessageInfo) -> bool {
             chat.ignore
                 .iter()
                 .any(|ignored| common::config::same_whatsapp_id(ignored, sender.user_base()))
+        })
+}
+
+/// A message that tags only members on the ignore list, such as another bot,
+/// is meant for them.
+fn tags_only_ignored_members(config: &HostWhatsAppConfig, msg: &wa::Message, chat: &Jid) -> bool {
+    let Some(context) = extract_context_info(msg) else {
+        return false;
+    };
+    let Some(settings) = config.chat_settings(&[chat.to_non_ad().to_string()]) else {
+        return false;
+    };
+    !context.mentioned_jid.is_empty()
+        && context.mentioned_jid.iter().all(|tagged| {
+            settings
+                .ignore
+                .iter()
+                .any(|ignored| common::config::same_whatsapp_id(ignored, tagged))
         })
 }
 
@@ -2266,6 +2288,25 @@ mod tests {
         assert!(!admitted("15551230001@s.whatsapp.net", None));
         assert!(!admitted("77@lid", Some("15551230001@s.whatsapp.net")));
         assert!(admitted("77@lid", Some("15551230002@s.whatsapp.net")));
+
+        // Someone else tagging the ignored member is not talking to us either.
+        let tagging = |tagged: &[&str]| {
+            let message = proto!(wa::Message {
+                extended_text_message: proto!(wa::message::ExtendedTextMessage {
+                    text: "@them do this",
+                    context_info: proto!(wa::ContextInfo {
+                        mentioned_jid: tagged.iter().map(|jid| jid.to_string()).collect::<Vec<_>>(),
+                    }),
+                }),
+            });
+            let from_member = info(GROUP, "77@lid", false, true);
+            admit_message(&config, &message, &from_member, Some(&own_pn()), None).is_some()
+        };
+        assert!(!tagging(&["99@lid"]));
+        assert!(!tagging(&["15551230001@s.whatsapp.net"]));
+        assert!(tagging(&["99@lid", "15550000000@s.whatsapp.net"]));
+        assert!(tagging(&["55@lid"]), "an ordinary member");
+        assert!(tagging(&[]));
     }
 
     #[test]

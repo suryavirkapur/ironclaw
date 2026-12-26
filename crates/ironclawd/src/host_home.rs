@@ -149,7 +149,11 @@ pub fn prepare_host_home(config_path: &Path) -> Result<HostHomePrep, IronclawErr
         true
     };
 
-    let host_notes = host_readiness_notes();
+    let host_notes = if runs_without_a_vm(&config_path) {
+        Vec::new()
+    } else {
+        host_readiness_notes()
+    };
     Ok(HostHomePrep {
         config_path,
         root,
@@ -206,6 +210,13 @@ fn write_default_agent(agents_dir: &Path) -> Result<(), IronclawError> {
         DEFAULT_ASSISTANT_AGENT,
     )
     .map_err(|err| IronclawError::new(format!("write default agent failed: {err}")))
+}
+
+fn runs_without_a_vm(config_path: &Path) -> bool {
+    load_host_config_from_path(config_path).is_ok_and(|config| {
+        crate::state::RuntimeExecutionMode::from_config(&config)
+            == crate::state::RuntimeExecutionMode::HostOnly
+    })
 }
 
 fn host_readiness_notes() -> Vec<String> {

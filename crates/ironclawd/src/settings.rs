@@ -240,6 +240,7 @@ pub(crate) fn merge_live(running: &HostConfig, file: HostConfig) -> HostConfig {
     whatsapp.home_chat = live.home_chat;
     whatsapp.chats = live.chats;
     whatsapp.burst_window_ms = live.burst_window_ms;
+    whatsapp.progress_note_seconds = live.progress_note_seconds;
     whatsapp.groups = live.groups;
     whatsapp.require_mention = live.require_mention;
     whatsapp.group_replies = live.group_replies;

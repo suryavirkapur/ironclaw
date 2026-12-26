@@ -145,7 +145,7 @@ impl WhatsAppCloudRuntime {
         let rx = self.inner.rx.lock().ok()?.take()?;
         Some(WhatsAppCloudChannel {
             runtime: self.clone(),
-            rx,
+            rx: rx.into(),
         })
     }
 
@@ -503,7 +503,7 @@ fn fallback_media_filename(kind: WhatsAppMediaKind, media_id: &str, mime_type: &
 
 pub(crate) struct WhatsAppCloudChannel {
     runtime: WhatsAppCloudRuntime,
-    rx: mpsc::Receiver<IncomingMessage>,
+    rx: tokio::sync::Mutex<mpsc::Receiver<IncomingMessage>>,
 }
 
 impl WhatsAppCloudChannel {
@@ -526,8 +526,8 @@ impl Channel for WhatsAppCloudChannel {
         Some(crate::channel::direct_chat_guidance())
     }
 
-    async fn recv(&mut self) -> Option<IncomingMessage> {
-        self.rx.recv().await
+    async fn recv(&self) -> Option<IncomingMessage> {
+        self.rx.lock().await.recv().await
     }
 
     async fn send_text(
@@ -710,7 +710,7 @@ mod tests {
         let second = channel.recv().await.expect("second message");
         assert_eq!(second.text, "again");
         assert!(
-            channel.rx.try_recv().is_err(),
+            channel.rx.get_mut().try_recv().is_err(),
             "duplicate and stranger dropped"
         );
 

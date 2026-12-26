@@ -413,8 +413,9 @@ The host checks the message source, not just the text. These do not authorize ex
 - a correct code after expiry;
 - a code for another user/agent identity.
 
-After execution, the channel receives a direct host message saying the action succeeded or failed.
-The original model turn does not resume automatically; the user can ask a follow-up question.
+After execution, the assistant is given the result as data, says how it went, and carries on with
+the request the action was part of. If the model cannot answer, the host says it itself: "Done." or
+what went wrong. With a guest VM, the user gets the host's message only.
 
 ## Prompt-injection guidance
 

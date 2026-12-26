@@ -447,6 +447,12 @@ impl CredentialBroker {
         self.path.as_ref()
     }
 
+    /// Whether a sign-in is stored under this name. An unreadable store counts
+    /// as yes, so that using it reports what is wrong.
+    pub fn has_credential(&self, name: &str) -> bool {
+        read_credential_file(&self.path).map_or(true, |file| file.credentials.contains_key(name))
+    }
+
     pub async fn upsert_credential(
         &self,
         name: &str,

@@ -9,7 +9,7 @@ use tokio::time::Instant;
 
 use crate::host_runtime::tool_specs_for_agent;
 use crate::host_tools::truncate_tool_output;
-use crate::host_tools_impl::execute_requested_host_tool;
+use crate::host_tools_impl::{execute_requested_host_tool, McpCallInput};
 use crate::llm_client::ConversationMessage;
 use crate::state::{personal_assistant_agent, AppState, IronclawError};
 use crate::storage::{load_memory_block, now_ms};
@@ -22,6 +22,10 @@ pub(crate) const MEMORY_PROMPT_BUDGET_CHARS: usize = 3200;
 const NO_MORE_TOOLS: &str = "[You have used up the time or steps you had for tools, and none are \
 left. Give the final answer now, in the form asked for, from what you already found. Say briefly \
 what you didn't get to, and invent nothing.]";
+
+const CUT_SHORT: &str = "[Something went wrong on your side, so you can't use tools any more for \
+this. Tell them now what you got done, what you found and what is still left, from the steps above. \
+Invent nothing.]";
 
 const STOPPED_STEP: &str =
     "stopped before it finished: out of time. If it was changing something, \
@@ -268,6 +272,16 @@ pub(crate) fn personal_mcp_prompt_context(state: &AppState, agent_id: &str) -> S
             continue;
         }
         visible_routes = visible_routes.saturating_add(server.tools.len());
+        if state.mcp_gateway.needs_sign_in(server) {
+            lines.push(format!(
+                "- server=`{0}`: NOT CONNECTED, nobody has signed in, so every call to it fails. \
+Don't call it. If the user asks for something that needs it, say {0} is not connected yet and they \
+can ask you to connect it in their own chat. Never write a sign-in link yourself; only pass on one \
+a tool just returned. In check-ins and briefs don't bring it up unless the owner asked about it.",
+                server.id
+            ));
+            continue;
+        }
         let (ask, direct): (Vec<_>, Vec<_>) = server
             .tools
             .iter()
@@ -790,26 +804,16 @@ async fn run_host_steps(
     let out_of_time = || tools_until.is_some_and(|until| Instant::now() >= until);
 
     loop {
-        let step_failed = |err: &dyn std::fmt::Display, first: bool| {
-            let message = format!("agent step failed: {err}");
-            if first {
-                IronclawError::model_unreachable(message)
-            } else {
-                IronclawError::new(message)
-            }
-        };
         if out_of_time() || observations.len() >= max_steps {
-            return state
-                .llm_client
-                .answer_without_tools(
-                    user_text,
-                    Some(memory_block),
-                    history,
-                    observations,
-                    NO_MORE_TOOLS,
-                )
-                .await
-                .map_err(|err| step_failed(&err, observations.is_empty()));
+            return answer_from_steps(
+                state,
+                user_text,
+                memory_block,
+                history,
+                observations,
+                NO_MORE_TOOLS,
+            )
+            .await;
         }
         let planning = state.llm_client.plan_tool_or_answer(
             user_text,
@@ -825,15 +829,39 @@ async fn run_host_steps(
             },
             None => planning.await,
         };
-        let plan = planned.map_err(|err| step_failed(&err, observations.is_empty()))?;
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(err) if observations.is_empty() => {
+                return Err(IronclawError::model_unreachable(format!(
+                    "agent step failed: {err}"
+                )))
+            }
+            // Don't throw away what is already done and found.
+            Err(err) => {
+                tracing::warn!(
+                    steps = observations.len(),
+                    "model failed mid-turn; answering from the steps so far: {err}"
+                );
+                return answer_from_steps(
+                    state,
+                    user_text,
+                    memory_block,
+                    history,
+                    observations,
+                    CUT_SHORT,
+                )
+                .await;
+            }
+        };
 
         let calls = match plan {
             ToolPlan::Answer { text } => return Ok(text),
             ToolPlan::Tool { tool, input } => vec![PlannedToolCall { tool, input }],
             ToolPlan::Tools { calls } => calls,
         };
-        for PlannedToolCall { tool, input } in calls {
-            let call_id = observations.len() as u64 + 1;
+        let first_id = observations.len();
+        let run = |index: usize, call: PlannedToolCall| async move {
+            let PlannedToolCall { tool, input } = call;
             let started = Instant::now();
             let (ok, output, images) = if out_of_time() {
                 (false, "not run: out of time".to_string(), Vec::new())
@@ -844,7 +872,7 @@ async fn run_host_steps(
                     allowed_tools,
                     history,
                     reaction_ctx,
-                    call_id,
+                    index as u64 + 1,
                     &tool,
                     &input,
                 );
@@ -862,16 +890,72 @@ async fn run_host_steps(
                 ms = started.elapsed().as_millis() as u64,
                 "agent step"
             );
-            observations.push(ToolLoopObservation {
-                iteration: observations.len() + 1,
+            ToolLoopObservation {
+                iteration: index + 1,
                 tool,
                 input,
                 ok,
                 output: truncate_tool_output(&output),
                 images,
-            });
+            }
+        };
+        // Lookups the model asked for together run together. Anything that
+        // may change something waits for what came before it.
+        let mut calls = calls.into_iter().enumerate().peekable();
+        while let Some((index, call)) = calls.next() {
+            let mut together = vec![run(first_id + index, call.clone())];
+            if is_lookup(state, user_id, &call) {
+                while let Some((index, next)) = calls.next_if(|(_, next)| {
+                    together.len() < MAX_PARALLEL_LOOKUPS && is_lookup(state, user_id, next)
+                }) {
+                    together.push(run(first_id + index, next));
+                }
+            }
+            observations.extend(futures::future::join_all(together).await);
         }
     }
+}
+
+const MAX_PARALLEL_LOOKUPS: usize = 6;
+
+/// Whether a call only reads, so it can run alongside others like it.
+fn is_lookup(state: &AppState, user_id: &str, call: &PlannedToolCall) -> bool {
+    match call.tool.as_str() {
+        "file_read" | "weather" | "mcp_tools" | "followup_list" | "routine_list" | "skill_list"
+        | "skill_load" => true,
+        "mcp_call" => serde_json::from_str::<McpCallInput>(&call.input).is_ok_and(|input| {
+            state
+                .mcp_gateway
+                .is_read_only(user_id, &input.server, &input.tool)
+        }),
+        _ => false,
+    }
+}
+
+/// Write the final answer from the steps taken, with no more tools.
+async fn answer_from_steps(
+    state: &AppState,
+    user_text: &str,
+    memory_block: &str,
+    history: Option<&[ConversationMessage]>,
+    steps: &[ToolLoopObservation],
+    why: &str,
+) -> Result<String, IronclawError> {
+    state
+        .llm_client
+        .answer_without_tools(user_text, Some(memory_block), history, steps, why)
+        .await
+        .map_err(|err| {
+            if steps.is_empty() {
+                return IronclawError::model_unreachable(format!("agent step failed: {err}"));
+            }
+            tracing::error!(steps = steps.len(), "no answer after a turn's steps: {err}");
+            IronclawError::new(format!(
+                "I took {} steps on this, but my language model stopped answering before I could \
+report back. What I did stays done; ask me to check where it stands.",
+                steps.len()
+            ))
+        })
 }
 
 /// Run one tool the model picked: whether it worked, its output and any images.
@@ -969,7 +1053,10 @@ mod main_tests {
 
     #[test]
     fn personal_assistant_gets_mcp_tool_and_prompt_policy() {
-        let (_directory, state) = personal_assistant_test_state();
+        let (_directory, state) =
+            crate::test_support::personal_assistant_test_state_with(|config| {
+                config.assistant.mcp[0].credential = None;
+            });
         let tools = allowed_tools_for_agent(&state, "owner");
         assert!(tools.iter().any(|tool| tool == "mcp_call"));
         let other_tools = allowed_tools_for_agent(&state, "someone-else");
@@ -985,6 +1072,112 @@ mod main_tests {
 
         let other_prompt = agent_prompt_context(&state, "someone-else");
         assert!(!other_prompt.contains("Personal assistant MCP policy"));
+    }
+
+    #[test]
+    fn a_server_nobody_signed_in_to_is_not_offered() {
+        let (_directory, state) = personal_assistant_test_state();
+        let prompt = personal_mcp_prompt_context(&state, "owner");
+        assert!(prompt.contains("server=`google-workspace`: NOT CONNECTED"));
+        assert!(!prompt.contains("search_gmail_messages"));
+    }
+
+    #[test]
+    fn only_calls_that_just_read_count_as_lookups() {
+        let (_directory, state) = personal_assistant_test_state();
+        let lookup = |tool: &str, input: serde_json::Value| {
+            let call = PlannedToolCall {
+                tool: tool.to_string(),
+                input: input.to_string(),
+            };
+            is_lookup(&state, "owner", &call)
+        };
+        let mcp = |tool: &str| {
+            lookup(
+                "mcp_call",
+                serde_json::json!({"server": "google-workspace", "tool": tool, "arguments": {}}),
+            )
+        };
+        assert!(mcp("search_gmail_messages"));
+        assert!(!mcp("send_gmail_message"));
+        assert!(!mcp("made_up"));
+        assert!(lookup("followup_list", serde_json::json!({})));
+        for tool in [
+            "bash",
+            "file_write",
+            "computer",
+            "followup_done",
+            "settings_set",
+        ] {
+            assert!(!lookup(tool, serde_json::json!({})), "{tool}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lookups_asked_for_together_run_together() {
+        // Each lookup answers only once the other one has arrived too.
+        let both = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let server = crate::test_support::mcp_server(move |tool| {
+            let both = both.clone();
+            async move {
+                both.wait().await;
+                serde_json::json!({ "from": tool })
+            }
+        })
+        .await;
+        let call = |id: &str, tool: &str| {
+            serde_json::json!({"id": id, "type": "function", "function": {
+                "name": "mcp_call",
+                "arguments": serde_json::json!({"server": "s", "tool": tool, "arguments": {}})
+                    .to_string(),
+            }})
+        };
+        let calls = serde_json::json!([call("1", "mail"), call("2", "calendar")]);
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let model = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let mut seen = seen.lock().unwrap();
+                let message = if seen.is_empty() {
+                    serde_json::json!({"role": "assistant", "content": null, "tool_calls": calls})
+                } else {
+                    serde_json::json!({"role": "assistant", "content": "ok"})
+                };
+                seen.push(body);
+                std::future::ready(axum::Json(serde_json::json!({
+                    "id": "1", "object": "chat.completion", "created": 1, "model": "m",
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": message}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                })))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, model).await });
+        let (_directory, state) =
+            crate::test_support::personal_assistant_test_state_with(|config| {
+                config.llm.api = common::config::HostLlmApi::ChatCompletions;
+                config.llm.base_url = format!("http://{address}/v1");
+                let grant = &mut config.assistant.mcp[0];
+                grant.id = "s".to_string();
+                grant.server = server;
+                grant.credential = None;
+                grant.tools = vec!["mail".to_string(), "calendar".to_string()];
+                grant.read_only = grant.tools.clone();
+                grant.confirm = Vec::new();
+            });
+        let tools = allowed_tools_for_agent(&state, "owner");
+        let turn = run_host_turn(&state, "owner", &tools, "brief me", None, None);
+        let answer = tokio::time::timeout(Duration::from_secs(10), turn)
+            .await
+            .expect("the lookups waited for each other")
+            .expect("turn");
+        assert_eq!(answer, "ok");
+        // Results go back in the order they were asked for.
+        let second = requests.lock().unwrap()[1].to_string();
+        let mail = second.find("from\\\\\\\"").expect("a result");
+        assert!(second[mail..].find("mail") < second[mail..].find("calendar"));
     }
 
     #[test]

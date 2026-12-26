@@ -280,6 +280,23 @@ impl McpGateway {
         }
     }
 
+    /// Whether the owner still has to sign in before this server answers.
+    pub fn needs_sign_in(&self, grant: &HostMcpGrant) -> bool {
+        grant.credential.as_deref().is_some_and(|credential| {
+            !self.config.mcp_credential_env.contains_key(credential)
+                && !self.credential_broker.has_credential(credential)
+        })
+    }
+
+    /// Whether the owner listed this tool as one that only reads.
+    pub fn is_read_only(&self, subject: &str, server_id: &str, tool: &str) -> bool {
+        self.resolve_access_for_tool(subject, server_id, tool)
+            .is_ok_and(|server| server.source == McpGrantSource::Personal)
+            && self.personal().iter().any(|grant| {
+                grant.id == server_id && grant.read_only.iter().any(|listed| listed == tool)
+            })
+    }
+
     pub fn tool_policy(
         &self,
         subject: &str,

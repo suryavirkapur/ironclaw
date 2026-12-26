@@ -107,6 +107,7 @@ const SETTINGS: &[Setting] = &[
     setting("whatsapp.group_replies", Kind::Choice(&["mention", "smart", "all"]), "Default for groups. mention: only when mentioned or replied to. smart: also when clearly useful. all: every message."),
     setting("whatsapp.self_chat_enabled", Kind::Bool, "Also answer in the linked account's own 'message yourself' chat."),
     setting("whatsapp.burst_window_ms", Kind::Int(0, 20_000), "Wait this long for more messages before answering, so quick bursts get one reply. 0 answers each."),
+    setting("whatsapp.progress_note_seconds", Kind::Int(0, 3_600), "In a direct chat, say once that you are still working on a request after this many seconds. 0 never does."),
     setting("whatsapp.max_media_bytes", Kind::Int(100_000, 100_000_000), "Largest attachment to accept or send, in bytes."),
     setting("llm.model", Kind::Text, "Model you run on, as an id of the configured provider. Tested before switching; the old one stays if it fails."),
     setting("llm.vision", Kind::Bool, "Whether that model accepts images. Turn off for text-only models."),

@@ -319,7 +319,7 @@ impl TelegramClient {
 pub(crate) struct TelegramChannel {
     settings: TelegramSettings,
     client: TelegramClient,
-    rx: mpsc::Receiver<IncomingMessage>,
+    rx: tokio::sync::Mutex<mpsc::Receiver<IncomingMessage>>,
     ingress_task: tokio::task::JoinHandle<()>,
 }
 
@@ -339,7 +339,7 @@ impl TelegramChannel {
         Ok(Self {
             settings,
             client,
-            rx,
+            rx: rx.into(),
             ingress_task,
         })
     }
@@ -452,8 +452,8 @@ impl Channel for TelegramChannel {
         TELEGRAM_CHUNK_MAX_CHARS
     }
 
-    async fn recv(&mut self) -> Option<IncomingMessage> {
-        self.rx.recv().await
+    async fn recv(&self) -> Option<IncomingMessage> {
+        self.rx.lock().await.recv().await
     }
 
     async fn send_text(

@@ -256,6 +256,10 @@ fn default_whatsapp_burst_window_ms() -> u64 {
     2500
 }
 
+fn default_whatsapp_progress_note_seconds() -> u64 {
+    90
+}
+
 fn default_true() -> bool {
     true
 }
@@ -526,6 +530,10 @@ pub struct HostWhatsAppConfig {
     /// quick messages become one turn. 0 answers every message separately.
     #[serde(default = "default_whatsapp_burst_window_ms")]
     pub burst_window_ms: u64,
+    /// In a direct chat, say once that a request is still being worked on
+    /// after this many seconds. 0 never does.
+    #[serde(default = "default_whatsapp_progress_note_seconds")]
+    pub progress_note_seconds: u64,
     #[serde(default)]
     pub phone_number_id: Option<String>,
     #[serde(default = "default_whatsapp_graph_api_version")]
@@ -647,6 +655,7 @@ impl Default for HostWhatsAppConfig {
             home_chat: None,
             chats: BTreeMap::new(),
             burst_window_ms: default_whatsapp_burst_window_ms(),
+            progress_note_seconds: default_whatsapp_progress_note_seconds(),
             groups: vec![],
             require_mention: None,
             group_replies: None,
