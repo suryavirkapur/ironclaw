@@ -494,6 +494,12 @@ fn incoming_channel_message(incoming: IncomingWhatsAppMessage) -> IncomingMessag
         conversation_id: incoming.sender_jid.clone(),
         quoted_text: incoming.quote_text.clone(),
     });
+    let reacted_to = incoming.reaction.as_ref().map(|reaction| ReplyReference {
+        message_id: reaction.target_message_id.clone(),
+        sender_id: reaction.target_author.clone(),
+        conversation_id: incoming.sender_jid.clone(),
+        quoted_text: None,
+    });
     let from_group_owner = incoming
         .group
         .as_ref()
@@ -513,6 +519,7 @@ fn incoming_channel_message(incoming: IncomingWhatsAppMessage) -> IncomingMessag
         upload: incoming.upload,
         reply_context: inbound_reply_context,
         reply,
+        reacted_to,
         group_addressed,
         from_group_owner,
     }
@@ -844,6 +851,7 @@ mod tests {
     fn reaction_messages_pass_through_recv_without_quote_reference() {
         let reaction = crate::whatsapp::WhatsAppReactionInfo {
             target_message_id: "ABC".to_string(),
+            target_author: "15550000000@s.whatsapp.net".to_string(),
             emoji: "👍".to_string(),
         };
         let incoming = IncomingWhatsAppMessage {
@@ -862,6 +870,9 @@ mod tests {
         let converted = incoming_channel_message(incoming);
         assert_eq!(converted.text, "[Reacted with 👍 to message ABC]");
         assert!(converted.reply.is_none());
+        let reacted_to = converted.reacted_to.expect("reacted message");
+        assert_eq!(reacted_to.message_id, "ABC");
+        assert_eq!(reacted_to.sender_id, "15550000000@s.whatsapp.net");
         assert!(converted.upload.is_none());
         assert_eq!(converted.conversation_id, "15551234567@s.whatsapp.net");
     }

@@ -151,6 +151,9 @@ fn merge_burst(current: &mut IncomingMessage, next: IncomingMessage) {
     if next.reply.is_some() {
         current.reply = next.reply;
     }
+    if next.reacted_to.is_some() {
+        current.reacted_to = next.reacted_to;
+    }
 }
 
 #[cfg(test)]

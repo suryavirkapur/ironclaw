@@ -67,6 +67,8 @@ pub struct WhatsAppGroupTurn {
 pub struct WhatsAppReactionInfo {
     /// ID of the message the reaction targets.
     pub target_message_id: String,
+    /// JID of that message's author; empty when the reaction does not say.
+    pub target_author: String,
     /// Reaction emoji; empty when the sender removed their reaction.
     pub emoji: String,
 }
@@ -529,6 +531,7 @@ async fn handle_incoming_message(
         };
         let from_owner = is_from_owner(client, filter_config, info).await;
         let reaction = WhatsAppReactionInfo {
+            target_author: reaction_target_author(msg, info, own_pn.as_ref()).unwrap_or_default(),
             target_message_id,
             emoji,
         };
@@ -929,6 +932,28 @@ pub fn extract_reaction_from_message(msg: &wa::Message) -> Option<(String, Strin
         .filter(|id| !id.is_empty())?;
     let emoji = reaction.text.as_deref().unwrap_or_default().trim();
     Some((target.to_string(), emoji.to_string()))
+}
+
+/// Who wrote the message a reaction was put on. The key in a reaction is
+/// written from the reacting person's side: `from_me` means their own message.
+fn reaction_target_author(
+    msg: &wa::Message,
+    info: &MessageInfo,
+    own_pn: Option<&Jid>,
+) -> Option<String> {
+    let reaction = msg.get_base_message().reaction_message.as_option()?;
+    let key = reaction.key.as_option()?;
+    let source = &info.source;
+    let author = if key.from_me.unwrap_or(false) {
+        source.sender.clone()
+    } else if source.is_group || source.chat.is_group() {
+        key.participant.as_deref()?.trim().parse().ok()?
+    } else if source.is_from_me {
+        source.chat.clone()
+    } else {
+        own_pn?.clone()
+    };
+    Some(author.to_non_ad().to_string())
 }
 
 /// Extract text content from a WhatsApp message. Media captions count as text.
@@ -2876,14 +2901,60 @@ mod tests {
     }
 
     #[test]
+    fn reaction_target_author_is_read_from_the_reacting_side() {
+        let group = "120363000000000000@g.us";
+        let friend = "15551234567@s.whatsapp.net";
+        let other = "15557654321@s.whatsapp.net";
+        let own = own_pn();
+        let own_jid = own.to_string();
+        for (chat, sender, sent_by_us, from_me, participant, author) in [
+            (group, friend, false, true, None, Some(friend)),
+            (group, friend, false, false, Some(other), Some(other)),
+            (
+                group,
+                friend,
+                false,
+                false,
+                Some(&*own_jid),
+                Some(&*own_jid),
+            ),
+            (group, friend, false, false, None, None),
+            (friend, friend, false, true, None, Some(friend)),
+            (friend, friend, false, false, None, Some(&*own_jid)),
+            (friend, &*own_jid, true, false, None, Some(friend)),
+            (friend, &*own_jid, true, true, None, Some(&*own_jid)),
+        ] {
+            let mut key = proto!(wa::MessageKey {
+                from_me: from_me,
+                id: "ABC".to_string(),
+            });
+            key.participant = participant.map(str::to_string);
+            let message = proto!(wa::Message {
+                reaction_message: proto!(wa::message::ReactionMessage {
+                    key: key,
+                    text: "👍".to_string(),
+                }),
+            });
+            let info = info(chat, sender, sent_by_us, chat == group);
+            assert_eq!(
+                reaction_target_author(&message, &info, Some(&own)).as_deref(),
+                author,
+                "{chat} {sender} {from_me} {participant:?}"
+            );
+        }
+    }
+
+    #[test]
     fn reaction_agent_text_describes_add_and_removal() {
         let added = WhatsAppReactionInfo {
             target_message_id: "ABC".to_string(),
+            target_author: String::new(),
             emoji: "👍".to_string(),
         };
         assert_eq!(added.agent_text(), "[Reacted with 👍 to message ABC]");
         let removed = WhatsAppReactionInfo {
             target_message_id: "ABC".to_string(),
+            target_author: String::new(),
             emoji: String::new(),
         };
         assert!(removed.is_removal());

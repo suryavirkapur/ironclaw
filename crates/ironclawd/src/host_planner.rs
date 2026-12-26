@@ -571,6 +571,8 @@ pub(crate) struct HostReactionContext<'a> {
     pub channel: &'a dyn crate::channel::Channel,
     pub conversation_id: &'a str,
     pub default_reply: Option<&'a crate::channel::ReplyReference>,
+    /// The message the person put an emoji on, when that started the turn.
+    pub reacted_to: Option<&'a crate::channel::ReplyReference>,
 }
 
 pub(crate) async fn execute_whatsapp_react_tool(
@@ -600,8 +602,12 @@ pub(crate) async fn execute_whatsapp_react_tool(
 
     let owned_target;
     let target = if let Some(message_id) = explicit_id {
-        if let Some(default) = ctx.default_reply.filter(|r| r.message_id == message_id) {
-            default
+        let known = [ctx.default_reply, ctx.reacted_to]
+            .into_iter()
+            .flatten()
+            .find(|known| known.message_id == message_id);
+        if let Some(known) = known {
+            known
         } else {
             owned_target = crate::channel::ReplyReference {
                 message_id: message_id.to_string(),
@@ -614,7 +620,7 @@ pub(crate) async fn execute_whatsapp_react_tool(
             };
             &owned_target
         }
-    } else if let Some(default) = ctx.default_reply {
+    } else if let Some(default) = ctx.default_reply.or(ctx.reacted_to) {
         default
     } else {
         return (
@@ -923,6 +929,9 @@ fn is_lookup(state: &AppState, user_id: &str, call: &PlannedToolCall) -> bool {
     match call.tool.as_str() {
         "file_read" | "weather" | "mcp_tools" | "followup_list" | "routine_list" | "skill_list"
         | "skill_load" => true,
+        // In host-only mode a search or fetch keeps nothing between calls. The
+        // guest's browser has one shared session.
+        "browser" => state.execution_mode == crate::state::RuntimeExecutionMode::HostOnly,
         "mcp_call" => serde_json::from_str::<McpCallInput>(&call.input).is_ok_and(|input| {
             state
                 .mcp_gateway
@@ -1082,6 +1091,67 @@ mod main_tests {
         assert!(!prompt.contains("search_gmail_messages"));
     }
 
+    /// Remembers which message each reaction was put on.
+    #[derive(Default)]
+    struct ReactionChannel(std::sync::Mutex<Vec<(String, String)>>);
+
+    #[async_trait::async_trait]
+    impl crate::channel::Channel for ReactionChannel {
+        fn name(&self) -> &'static str {
+            "reactions"
+        }
+
+        async fn recv(&self) -> Option<crate::channel::IncomingMessage> {
+            None
+        }
+
+        async fn send_text(
+            &self,
+            _conversation_id: &str,
+            _text: &str,
+            _reply: Option<&crate::channel::ReplyReference>,
+        ) -> Result<(), IronclawError> {
+            Ok(())
+        }
+
+        async fn send_reaction(
+            &self,
+            _conversation_id: &str,
+            reply: &crate::channel::ReplyReference,
+            _emoji: &str,
+        ) -> Result<(), IronclawError> {
+            let target = (reply.message_id.clone(), reply.sender_id.clone());
+            self.0.lock().unwrap().push(target);
+            Ok(())
+        }
+
+        fn is_allowed(&self, _sender_id: &str) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn reacting_back_targets_the_message_that_got_the_reaction() {
+        let channel = ReactionChannel::default();
+        let reacted_to = crate::channel::ReplyReference {
+            message_id: "ABC".to_string(),
+            sender_id: "author".to_string(),
+            ..Default::default()
+        };
+        let ctx = HostReactionContext {
+            channel: &channel,
+            conversation_id: "group",
+            default_reply: None,
+            reacted_to: Some(&reacted_to),
+        };
+        for input in [r#"{"emoji":"👍"}"#, r#"{"emoji":"👍","message_id":"ABC"}"#] {
+            let (ok, output) = execute_whatsapp_react_tool(&ctx, input).await;
+            assert!(ok, "{output}");
+        }
+        let target = ("ABC".to_string(), "author".to_string());
+        assert_eq!(*channel.0.lock().unwrap(), [target.clone(), target]);
+    }
+
     #[test]
     fn only_calls_that_just_read_count_as_lookups() {
         let (_directory, state) = personal_assistant_test_state();
@@ -1102,6 +1172,10 @@ mod main_tests {
         assert!(!mcp("send_gmail_message"));
         assert!(!mcp("made_up"));
         assert!(lookup("followup_list", serde_json::json!({})));
+        assert!(lookup(
+            "browser",
+            serde_json::json!({"action": "search", "query": "news"})
+        ));
         for tool in [
             "bash",
             "file_write",

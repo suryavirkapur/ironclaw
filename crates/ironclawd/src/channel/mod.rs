@@ -49,6 +49,8 @@ pub(crate) struct IncomingMessage {
     /// It is forwarded to the agent without changing command parsing semantics.
     pub reply_context: Option<String>,
     pub reply: Option<ReplyReference>,
+    /// For an emoji reaction, the message it was put on. Answers do not quote it.
+    pub reacted_to: Option<ReplyReference>,
     /// `Some` for group-chat messages: whether the message was aimed at the
     /// assistant (mention or reply to it).
     pub group_addressed: Option<bool>,
@@ -993,6 +995,7 @@ async fn handle_channel_text_once<C: Channel>(
             channel,
             conversation_id: &session.conversation_id,
             default_reply: incoming.reply.as_ref(),
+            reacted_to: incoming.reacted_to.as_ref(),
         };
         let output = run_host_turn(
             state,
@@ -1789,6 +1792,7 @@ fn chat_message(conversation: &str, sender: &str, text: &str, at: u64) -> Incomi
         upload: None,
         reply_context: None,
         reply: None,
+        reacted_to: None,
         group_addressed: None,
         from_group_owner: false,
     }
@@ -2343,6 +2347,7 @@ mod tests {
             }),
             reply_context: Some("[Replying to an earlier WhatsApp message: hello]".to_string()),
             reply: None,
+            reacted_to: None,
             group_addressed: None,
             from_group_owner: false,
         };
@@ -2914,6 +2919,7 @@ mod tests {
             upload: None,
             reply_context: None,
             reply: None,
+            reacted_to: None,
             group_addressed: None,
             from_group_owner: false,
         };

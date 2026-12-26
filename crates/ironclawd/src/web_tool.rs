@@ -699,6 +699,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "uses the internet"]
     async fn live_search_and_fetch() {
+        // Called directly, so the keyless search cannot hide a Brave failure.
+        let brave_api_key = crate::storage::brave_api_key_for_guest();
+        if !brave_api_key.is_empty() {
+            let web = Web {
+                allowed_domains: &[],
+                address_ok: is_public_address,
+            };
+            let output = web.search_brave("weather forecast", &brave_api_key).await;
+            println!("=== Brave\n{}", output.expect("Brave search"));
+        }
         for input in [
             r#"{"action":"search","query":"rust programming language latest release"}"#,
             r#"{"action":"fetch","url":"https://en.wikipedia.org/wiki/Rust_(programming_language)"}"#,

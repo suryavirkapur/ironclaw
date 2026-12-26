@@ -306,6 +306,7 @@ async fn prepare_message(runtime: &WhatsAppCloudRuntime, message: WhatsAppParsed
             conversation_id: sender_id,
             quoted_text: None,
         }),
+        reacted_to: None,
         group_addressed: None,
         from_group_owner: false,
     };

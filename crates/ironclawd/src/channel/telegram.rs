@@ -431,6 +431,7 @@ async fn telegram_ingress_loop(
                 upload,
                 reply_context: None,
                 reply: None,
+                reacted_to: None,
                 group_addressed: None,
                 from_group_owner: false,
             })
