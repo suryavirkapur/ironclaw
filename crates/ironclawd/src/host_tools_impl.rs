@@ -9,8 +9,8 @@ use crate::host_planner::{host_plan_tool_response, is_owner_assistant_identity};
 use crate::host_runtime::{create_channel_farm_task, owner_delegation_capability_allowed};
 use crate::host_tools::{run_host_tool_with_policy, truncate_tool_output};
 use crate::llm_client::ConversationMessage;
-use crate::state::{AppState, IronclawError};
-use crate::storage::{now_ms, open_memory_db};
+use crate::state::{AppState, IronclawError, RuntimeExecutionMode};
+use crate::storage::{brave_api_key_for_guest, now_ms, open_memory_db};
 use crate::vm::spawn_farm_task_dispatch;
 use crate::{assistant, confirmations, followups, mcp_confirm, permissions, routines, skills};
 
@@ -189,6 +189,17 @@ pub(crate) async fn execute_requested_host_tool(
         import_a2a_artifact(state, user_id, active_task_id, &request.input)
     } else if request.tool == "share_artifact" {
         share_a2a_artifact(state, user_id, active_task_id, &request.input)
+    } else if request.tool == "browser" && state.execution_mode == RuntimeExecutionMode::HostOnly {
+        if host_allowed_tools.iter().any(|tool| tool == "browser") {
+            crate::web_tool::run_web_tool(
+                &state.host_config.security.network.allowed_domains,
+                &brave_api_key_for_guest(),
+                &request.input,
+            )
+            .await
+        } else {
+            Err("tool not allowed: browser".to_string())
+        }
     } else {
         let host_tool_policy = permissions::host_tool_policy_for_agent(&state.host_config, user_id);
         run_host_tool_with_policy(

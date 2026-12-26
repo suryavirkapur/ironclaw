@@ -197,7 +197,7 @@ pub fn tool_spec(name: &str) -> ToolSpec {
             artifact_schema(),
         ),
         "browser" => (
-            "Search the live web or fetch an HTTP(S) page from inside the Firecracker guest. Use search first for current facts, then fetch an authoritative result URL. Never answer a current-fact question from model memory when this tool is available.",
+            "Search the live web or fetch an HTTP(S) page as readable text. Use search first for current facts, then fetch an authoritative result URL. Never answer a current-fact question from model memory when this tool is available.",
             object(
                 json!({
                     "action": {"type": "string", "enum": ["search", "fetch"]},

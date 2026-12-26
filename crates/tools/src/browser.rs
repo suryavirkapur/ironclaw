@@ -688,7 +688,8 @@ struct BraveResult {
     extra_snippets: Vec<String>,
 }
 
-fn readable_brave_results(raw: &str) -> Result<String, ToolError> {
+/// Format a Brave Search API response as a numbered list of results.
+pub fn readable_brave_results(raw: &str) -> Result<String, ToolError> {
     const MAX_RESULTS: usize = 12;
     let response: BraveSearchResponse = serde_json::from_str(raw)
         .map_err(|err| ToolError::new(format!("Brave Search response parse failed: {err}")))?;
@@ -719,7 +720,8 @@ fn readable_brave_results(raw: &str) -> Result<String, ToolError> {
     Ok(output)
 }
 
-fn xml_tag_text(input: &str, tag: &str) -> Option<String> {
+/// Plain text of the first `<tag>` element in a simple XML fragment.
+pub fn xml_tag_text(input: &str, tag: &str) -> Option<String> {
     let start_marker = format!("<{tag}>");
     let end_marker = format!("</{tag}>");
     let start = input.find(&start_marker)? + start_marker.len();

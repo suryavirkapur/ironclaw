@@ -7575,6 +7575,7 @@ name = "tools"
 version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
+ "html5ever",
  "libc",
  "reqwest 0.12.28",
  "scraper",

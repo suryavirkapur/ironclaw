@@ -1,15 +1,19 @@
 mod browser;
 mod catalog;
+mod readable;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-pub use browser::{BraveSearchCredentials, BrowserTool, BrowserToolConfig};
+pub use browser::{
+    readable_brave_results, xml_tag_text, BraveSearchCredentials, BrowserTool, BrowserToolConfig,
+};
 pub use catalog::{
     builtin_tool_names, is_owner_assistant_tool, is_settings_tool, tool_spec, ToolSpec,
     OWNER_ASSISTANT_TOOL_NAMES, SETTINGS_TOOL_NAMES, WHATSAPP_ADMIN_TOOL_NAMES,
 };
+pub use readable::{readable_page, ReadablePage};
 
 const BROWSER_MAX_OUTPUT_CHARS: usize = 50_000;
 const DEFAULT_BROWSER_SESSION: &str = "ironclaw";

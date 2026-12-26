@@ -35,6 +35,7 @@ mod storage;
 mod test_support;
 mod traces;
 mod vm;
+mod web_tool;
 mod websocket;
 mod whatsapp;
 mod whatsapp_cloud;

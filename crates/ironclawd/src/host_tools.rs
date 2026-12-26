@@ -667,7 +667,7 @@ fn requested_weather_cities(input: &str) -> Result<Vec<WeatherCity>, String> {
     Ok(cities)
 }
 
-fn domain_is_allowed(domain: &str, allowed_domains: &[String]) -> bool {
+pub(crate) fn domain_is_allowed(domain: &str, allowed_domains: &[String]) -> bool {
     if allowed_domains.is_empty() {
         return true;
     }
