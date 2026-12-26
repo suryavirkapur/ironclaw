@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 base64 = "*"
+html5ever = "0.39"
 libc = "*"
 reqwest = { version = "*", default-features = false, features = ["rustls-tls"] }
 scraper = "*"

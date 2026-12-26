@@ -165,7 +165,7 @@ Two layers.
 
 - `file_read` / `file_write`
 - `bash` / `code_exec`
-- `browser` (needs `BRAVE_API_KEY`)
+- `browser` (search needs `BRAVE_API_KEY`; optional in `host_only` mode)
 - `schedule_job` / `list_jobs`
 - `weather`
 - `publish_artifact`

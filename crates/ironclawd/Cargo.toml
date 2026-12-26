@@ -27,6 +27,7 @@ tokio = { version = "*", features = [
   "time",
   "process",
   "fs",
+  "net",
   "signal",
 ] }
 toml = "*"
